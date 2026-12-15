@@ -92,10 +92,12 @@ namespace reborn {
         GlUniform1ui pUniform1ui = nullptr;
 
         bool glewReady() {
-            static bool done = false;
+            // Success-only latch (v2.5.0): pre-v2.5.0 `done` was set before probing, so
+            // any transient (glew32.dll not loaded yet, GLEW tables still null before
+            // glewInit, no current context) permanently disabled the GPU path. Callers
+            // invoke this only for eligible large batches, so retrying is bounded.
             static bool ok = false;
-            if (done) return ok;
-            done = true;
+            if (ok) return true;
 
             HMODULE glew = GetModuleHandleA("glew32.dll");
             if (!glew) glew = LoadLibraryA("glew32.dll");
@@ -124,10 +126,17 @@ namespace reborn {
             pGetString = reinterpret_cast<GlGetString>(
                 opengl ? GetProcAddress(opengl, "glGetString") : nullptr
             );
-            // WGL failure markers are 1, 2, 3 and 0xFFFFFFFF; treat any of them as missing.
+            // WGL failure markers are 1, 2, 3 and -1 (0xFFFF...F). The pre-v2.5.0 check
+            // only tested `bits > 0xFFFF`, which -1 PASSES on Win64 — a broken driver
+            // returning -1 for a missing glDispatchCompute would have been stored as a
+            // callable pointer and jumped to on first dispatch. Reject every marker.
             PROC const dispatchProc = wglGetProcAddress("glDispatchCompute");
             uintptr_t const dispatchBits = reinterpret_cast<uintptr_t>(dispatchProc);
-            pDispatchCompute = dispatchProc != nullptr && dispatchBits > 0xFFFFu
+            bool const dispatchValid = dispatchProc != nullptr
+                && dispatchBits != 1 && dispatchBits != 2 && dispatchBits != 3
+                && dispatchBits != static_cast<uintptr_t>(-1)
+                && dispatchBits > 0xFFFFu;
+            pDispatchCompute = dispatchValid
                 ? reinterpret_cast<GlDispatchCompute>(dispatchProc)
                 : nullptr;
             pGenBuffers = reinterpret_cast<GlGenBuffers>(load("GenBuffers"));
@@ -205,8 +214,13 @@ bool projectVertex(float x, float y, float z, out float ndcX, out float ndcY) {
     return true;
 }
 
+// Fixed-slot emission (v2.5.0): quad i always writes indices[i*6 .. i*6+5], so kept
+// quads stay in atlas order and overlapping translucent quads blend in exactly the
+// original sequence. The pre-v2.5.0 atomicAdd append emitted in dispatch order, which
+// silently reordered blending within the batch. Culled quads write their first vertex
+// six times: two degenerate triangles, zero area, no fragments, order-irrelevant.
 void keepQuad(uint quad) {
-    uint slot = atomicAdd(count, 6u);
+    uint slot = quad * 6u;
     uint base = quad * 4u;
     indices[slot + 0u] = base + 0u;  // tl
     indices[slot + 1u] = base + 1u;  // bl
@@ -214,6 +228,14 @@ void keepQuad(uint quad) {
     indices[slot + 3u] = base + 3u;  // br
     indices[slot + 4u] = base + 2u;  // tr
     indices[slot + 5u] = base + 1u;  // bl
+}
+
+void cullQuad(uint quad) {
+    uint slot = quad * 6u;
+    uint base = quad * 4u;
+    for (uint i = 0u; i < 6u; ++i) {
+        indices[slot + i] = base;
+    }
 }
 
 void main() {
@@ -253,7 +275,8 @@ void main() {
         float area = abs(ax * by - ay * bx);
 
         if (outside || area < kAreaEpsilon) {
-            return;  // culled: zero area or fully outside the clip volume
+            cullQuad(quad);  // culled: zero area or fully outside the clip volume
+            return;
         }
     }
 
@@ -269,6 +292,7 @@ void main() {
         unsigned int s_program = 0;
         int s_mvpLocation = -1;
         int s_totalLocation = -1;
+        HGLRC s_context = nullptr;  // context the Ready objects were created in
 
         // 16383 kept quads * 6 indices * 4 bytes; mirrors the CPU filter's cap.
         constexpr std::size_t kMaxGpuQuads = 16383;
@@ -316,45 +340,65 @@ void main() {
             return true;
         }
 
+        // Latching policy (v2.5.0): transient conditions retry next call, deterministic
+        // ones latch Failed. Pre-v2.5.0 the state was set Failed BEFORE probing, so any
+        // transient (no current context, GLEW not initialized yet, version string null)
+        // permanently killed the feature. Deterministic = parsed GL < 4.3 under a live
+        // context, shader compile/link/uniform failure, buffer allocation failure.
         bool ensureReady() {
-            if (s_state != GlState::Untried) return s_state == GlState::Ready;
-            s_state = GlState::Failed;  // latch until proven ready
-
-            if (!glewReady()) {
-                log::warn("gpu batch cull: GL 4.3 entry points missing; falling back to the CPU filter");
-                return false;
+            if (s_state == GlState::Failed) return false;
+            HGLRC const currentContext = wglGetCurrentContext();
+            if (s_state == GlState::Ready) {
+                if (currentContext && currentContext == s_context) return true;
+                if (!currentContext) return false;  // transient: keep Ready, retry later
+                // Context recreated: cached handles belong to the dead context. Reset
+                // and re-probe below (old handles leak; recreation is not a GD path).
+                s_state = GlState::Untried;
+                s_commandBuffer = 0;
+                s_indexBuffer = 0;
+                s_program = 0;
+                s_mvpLocation = -1;
+                s_totalLocation = -1;
+                s_context = nullptr;
             }
+
+            if (!currentContext) return false;  // retryable: no GL context current
+            if (!glewReady()) return false;     // retryable: module/tables may fill later
 
             char const* version = reinterpret_cast<char const*>(pGetString(kGlVersion));
+            if (!version) return false;         // retryable: unreadable right now
             int major = 0, minor = 0;
             char* end = nullptr;
-            bool okVersion = version != nullptr;
-            if (okVersion) {
-                major = static_cast<int>(std::strtol(version, &end, 10));
-                okVersion = end != version;
-            }
+            major = static_cast<int>(std::strtol(version, &end, 10));
+            bool const okVersion = end != version;
             if (okVersion && end && *end == '.') {
                 minor = static_cast<int>(std::strtol(end + 1, &end, 10));
             }
             if (!okVersion || major < 4 || (major == 4 && minor < 3)) {
+                s_state = GlState::Failed;
                 log::warn("gpu batch cull: GL context is older than 4.3; falling back to the CPU filter");
                 return false;
             }
 
-            if (!buildProgram()) return false;
+            if (!buildProgram()) {
+                s_state = GlState::Failed;
+                return false;
+            }
 
             unsigned int buffers[2] = {0, 0};
             pGenBuffers(2, buffers);
             s_commandBuffer = buffers[0];
             s_indexBuffer = buffers[1];
             if (!s_commandBuffer || !s_indexBuffer) {
+                s_state = GlState::Failed;
                 log::warn("gpu batch cull: buffer allocation failed; falling back to the CPU filter");
                 return false;
             }
 
             // Indirect command for glDrawElementsIndirect:
             // count, instanceCount, firstIndex, baseVertex, baseInstance.
-            // count is rewritten by the compute shader each dispatch; the rest never changes.
+            // Orphaned with this dispatch's count every submit (see drawBatchGpuCull);
+            // this initial fill just establishes the storage.
             unsigned int const command[5] = {0, 1, 0, 0, 0};
             pBindBuffer(GL_ARRAY_BUFFER, s_commandBuffer);
             pBufferData(GL_ARRAY_BUFFER, static_cast<ptrdiff_t>(sizeof(command)), command, GL_STREAM_DRAW);
@@ -362,6 +406,7 @@ void main() {
             pBufferData(GL_ARRAY_BUFFER, static_cast<ptrdiff_t>(kMaxGpuQuads * 6ull * 4ull), nullptr, GL_STREAM_DRAW);
             pBindBuffer(GL_ARRAY_BUFFER, 0);
 
+            s_context = currentContext;
             s_state = GlState::Ready;
             log::info("gpu batch cull: GL 4.3 compute path ready");
             return true;
@@ -383,6 +428,8 @@ void main() {
 
     GpuCullResult drawBatchGpuCull(cocos2d::CCTextureAtlas* atlas, unsigned int total, GLuint batchProgram) {
         if (!atlas || total == 0 || total > kMaxGpuQuads) return GpuCullResult::Unavailable;
+        // Raw GL compute/indirect submission requires a confirmed OpenGL context.
+        if (!glFeaturesAllowed()) return GpuCullResult::Unavailable;
         if (!ensureReady()) return GpuCullResult::Unavailable;
 
         kmMat4 projection{};
@@ -402,15 +449,23 @@ void main() {
         kmMat4 mvp{};
         kmMat4Multiply(&mvp, &projection, &modelview);
 
-        // Reset the indirect command's count; the compute shader rewrites it.
-        unsigned int const zero = 0;
+        // Orphan both scratch buffers for this dispatch. Fixed-slot emission always
+        // submits total*6 indices (culled slots are degenerate), so the command count
+        // is known on the CPU. glBufferData with fresh storage is spec-guaranteed to
+        // leave any in-flight draw reading its own (renamed) storage untouched — the
+        // pre-v2.5.0 in-place BufferSubData zeroing raced the previous frame's
+        // indirect read on paper (same-context ordering saved it in practice).
+        unsigned int const command[5] = {total * 6u, 1, 0, 0, 0};
         pBindBuffer(GL_ARRAY_BUFFER, s_commandBuffer);
-        pBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<ptrdiff_t>(sizeof(zero)), &zero);
+        pBufferData(GL_ARRAY_BUFFER, static_cast<ptrdiff_t>(sizeof(command)), command, GL_STREAM_DRAW);
+        pBindBuffer(GL_ARRAY_BUFFER, 0);
+        pBindBuffer(GL_ARRAY_BUFFER, s_indexBuffer);
+        pBufferData(GL_ARRAY_BUFFER, static_cast<ptrdiff_t>(kMaxGpuQuads * 6ull * 4ull), nullptr, GL_STREAM_DRAW);
         pBindBuffer(GL_ARRAY_BUFFER, 0);
 
         // The atlas vertex VBO is read directly as an SSBO - the same bytes the original
-        // draw would upload, never a copy. The cmd buffer doubles as indirect command
-        // storage and as the atomic counter for the index output.
+        // draw would upload, never a copy. The cmd buffer is pure indirect-command
+        // storage now (fixed-slot emission needs no atomic counter).
         unsigned int const vbo = atlas->m_pBuffersVBO[0];
         pBindBufferBase(kGlShaderStorageBuffer, 0, vbo);
         pBindBufferBase(kGlShaderStorageBuffer, 1, s_commandBuffer);

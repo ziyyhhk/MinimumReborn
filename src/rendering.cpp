@@ -166,23 +166,26 @@ namespace reborn {
 
     // Uploads the atlas dirty range - byte-identical to what the original draw uploads -
     // and clears the dirty flag. Shared by the CPU and GPU filter paths.
+    // Reads m_pQuads directly: CCTextureAtlas::getQuads() sets m_bDirty on every call
+    // upstream, which would force a full upload per filtered batch even when nothing
+    // changed (pre-v2.5.0 waste; the original draw reads the field directly too).
     void uploadAtlasVerticesIfDirty(CCTextureAtlas* atlas, unsigned int total) {
         glBindBuffer(GL_ARRAY_BUFFER, atlas->m_pBuffersVBO[0]);
         if (atlas->m_bDirty) {
             glBufferSubData(
                 GL_ARRAY_BUFFER, 0,
                 static_cast<GLsizeiptr>(sizeof(ccV3F_C4B_T2F_Quad) * total),
-                atlas->getQuads()
+                atlas->m_pQuads
             );
             atlas->m_bDirty = false;
         }
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
-    // Enables PosColorTex attributes and binds the interleaved pointers against the atlas
-    // vertex VBO. The buffer binding captured at glVertexAttribPointer time persists.
-    void setupAtlasVertexAttribs(CCTextureAtlas* atlas) {
-        glBindBuffer(GL_ARRAY_BUFFER, atlas->m_pBuffersVBO[0]);
+    // Enables PosColorTex attributes and binds the interleaved pointers against the given
+    // vertex buffer. The buffer binding captured at glVertexAttribPointer time persists.
+    void setupVertexAttribsForBuffer(GLuint vbo) {
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
         ccGLEnableVertexAttribs(kCCVertexAttribFlag_PosColorTex);
         GLsizei const stride = static_cast<GLsizei>(sizeof(ccV3F_C4B_T2F));
         glVertexAttribPointer(
@@ -198,6 +201,10 @@ namespace reborn {
             reinterpret_cast<GLvoid const*>(offsetof(ccV3F_C4B_T2F, texCoords))
         );
         glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+
+    void setupAtlasVertexAttribs(CCTextureAtlas* atlas) {
+        setupVertexAttribsForBuffer(atlas->m_pBuffersVBO[0]);
     }
 
 }
@@ -216,6 +223,37 @@ namespace {
     unsigned g_frameId = 1;
     std::uint64_t g_frameCreatedBase = 0;
     bool g_editorFrame = false;
+
+    // Per-frame snapshot of the switches the draw hooks consult. Reading them costs one
+    // bool test per node instead of a config lookup plus several field reads, which
+    // matters because the sprite hook runs tens of thousands of times per frame.
+    // Everything is refreshed once in renderFrameBegin(), on the same thread that draws,
+    // AFTER any due config refresh, so the whole frame shares one generation. Declared
+    // here (top of file) because batch eligibility reads it too.
+    struct Flags {
+        bool any = false;
+        bool spriteFastPath = false;
+        bool sceneCull = false;
+        bool editorCull = false;
+        bool particleIdle = false;
+        bool particleCull = false;
+        bool editor = false;
+        bool batchCull = false;
+        bool customShaderFilter = false;
+        bool gpuBatchCull = false;
+        bool compactBatch = false;
+        bool shaderTrace = false;
+        // Particle simulation suppression, fully gated at snapshot time (enabled +
+        // Optimized + setting + the active scene's cull policy). The update hook runs
+        // in scheduler phase and reads this snapshot from the previous frame.
+        bool particleSuppress = false;
+        double sceneMargin = 160.0;
+        double editorMargin = 160.0;
+        double particleMargin = 128.0;
+        double suppressMargin = 128.0;
+    };
+
+    Flags g_flags;
 
     // Batch culling scans every quad in the atlas, which is cheap per quad but could add
     // up in a level with giant batches. This is the per-frame CPU budget, in quads. Once
@@ -259,6 +297,9 @@ namespace {
     struct Memo {
         CCNode const* node = nullptr;
         CCNode const* parent = nullptr;
+        // Position is part of the key (mirrors Slot): without it, a node moved in place
+        // between sibling examines was handed the pre-move basis by the memo fast path.
+        CCPoint position{};
         Basis basis;
     };
 
@@ -273,7 +314,9 @@ namespace {
         if (!node) return false;
 
         if (g_memoFrame == g_frameId && g_memo.node == node
-            && g_memo.parent == node->getParent()) {
+            && g_memo.parent == node->getParent()
+            && g_memo.position.x == node->getPositionX()
+            && g_memo.position.y == node->getPositionY()) {
             out = g_memo.basis;
             return true;
         }
@@ -288,6 +331,7 @@ namespace {
             out = slot.basis;
             g_memo.node = node;
             g_memo.parent = node->getParent();
+            g_memo.position = slot.position;
             g_memo.basis = slot.basis;
             g_memoFrame = g_frameId;
             return true;
@@ -310,6 +354,21 @@ namespace {
             return false;
         }
 
+        // The viewport rect is in the running scene's space. A node detached from that
+        // scene (overlay content, transient trees during transitions) must fail open
+        // rather than be tested against a rect it does not live in. Walked only on a
+        // cache miss, like the convertToWorldSpace calls above.
+        {
+            CCNode* root = node;
+            while (CCNode* parent = root->getParent()) root = parent;
+            auto* director = CCDirector::get();
+            if (director) {
+                if (auto* scene = director->getRunningScene()) {
+                    if (root != scene) return false;
+                }
+            }
+        }
+
         slot.node = node;
         slot.parent = node->getParent();
         slot.position = node->getPosition();
@@ -317,19 +376,25 @@ namespace {
         slot.basis = b;
         g_memo.node = node;
         g_memo.parent = node->getParent();
+        g_memo.position = slot.position;
         g_memo.basis = b;
         g_memoFrame = g_frameId;
         out = b;
         return true;
     }
 
-    // Squared version of the same number. The per-sprite hot path never needs the square
-    // root: the radius test below compares squared distance against squared radius.
+    // Squared largest singular value of the basis matrix (columns ux, uy): the true
+    // worst-case stretch of a sheared/rotated parent chain. The pre-v2.5.0 version took
+    // max(|ux|^2, |uy|^2), which understates sigma_max^2 by up to 2x for sheared bases —
+    // enough for a large sprite's edge pixels to be false-culled at the 16-unit margin.
+    // Per-sprite hot path still never needs a square root of the final radius: the test
+    // compares squared distance against squared radius (one sqrt here, on a miss path).
     double basisScaleSquared(Basis const& b) {
-        return std::max(
-            static_cast<double>(b.ux.x) * b.ux.x + static_cast<double>(b.ux.y) * b.ux.y,
-            static_cast<double>(b.uy.x) * b.uy.x + static_cast<double>(b.uy.y) * b.uy.y
-        );
+        double const a = static_cast<double>(b.ux.x) * b.ux.x + static_cast<double>(b.ux.y) * b.ux.y;
+        double const c = static_cast<double>(b.uy.x) * b.uy.x + static_cast<double>(b.uy.y) * b.uy.y;
+        double const dot = static_cast<double>(b.ux.x) * b.uy.x + static_cast<double>(b.ux.y) * b.uy.y;
+        double const disc = (a - c) * (a - c) + 4.0 * dot * dot;
+        return (a + c + std::sqrt(disc > 0.0 ? disc : 0.0)) * 0.5;
     }
 
     CCPoint toWorld(Basis const& b, CCPoint local) {
@@ -337,17 +402,8 @@ namespace {
                    b.origin.y + local.x * b.ux.y + local.y * b.uy.y);
     }
 
-    // Circle vs viewport expanded by margin. A zero radius tests the center only.
-    bool circleTouches(double cx, double cy, double radius, double margin) {
-        if (!g_view.valid) return true;
-        return cx + radius >= g_view.left - margin
-            && cx - radius <= g_view.right + margin
-            && cy + radius >= g_view.bottom - margin
-            && cy - radius <= g_view.top + margin;
-    }
-
-    // Same test without a square root: distance from the circle center to the expanded
-    // rectangle, squared, against the radius squared.
+    // Circle vs viewport expanded by margin, tested without a square root: distance
+    // from the circle center to the expanded rectangle, squared, against radius squared.
     bool circleTouchesSquared(double cx, double cy, double radiusSquared, double margin) {
         if (!g_view.valid) return true;
         double const left = g_view.left - margin;
@@ -364,6 +420,9 @@ namespace {
     bool spriteOffScreen(CCSprite* sprite, double margin) {
         CCNode* parent = sprite->getParent();
         if (!parent) return false;
+        // The radius bound assumes a plain position/rotation/scale transform. A skewed
+        // sprite can paint outside it, so skew fails open to "draw".
+        if (sprite->getSkewX() != 0.f || sprite->getSkewY() != 0.f) return false;
 
         // The sprite's quad is contentSize * scale, placed relative to its anchor point. The
         // anchor is not queried (the binding differs between engines), so the radius covers
@@ -407,6 +466,12 @@ namespace {
         tCCPositionType const type = system->getPositionType();
         if (type != kCCPositionTypeRelative && type != kCCPositionTypeGrouped) return false;
 
+        // Batched systems submit quads in the BATCH node's space, not the emitter's:
+        // stock update() adds m_obPosition for batched systems and the predicted AABB
+        // below (emitter basis o local pos) would be in the wrong space, risking false
+        // culls/freezes. Fail open; the batch node's own draw path handles visibility.
+        if (system->getBatchNode()) return false;
+
         // The emitter's own world basis, including its rotation and scale - not just the
         // parent's, which would under-bound a rotated or scaled emitter.
         Basis basis;
@@ -415,9 +480,12 @@ namespace {
         CCPoint const world = basis.origin;
         if (!isFinite(world.x) || !isFinite(world.y)) return false;
 
-        // Common case: the emitter is on screen, so a particle is guaranteed to be visible.
-        // This keeps the per-frame cost of visible systems to one point test.
-        if (circleTouches(world.x, world.y, 0.0, margin)) return false;
+        // No emitter-on-screen shortcut (removed in v2.5.0): an on-screen emitter can
+        // spray every live particle off-screen, so "emitter visible" never implied "a
+        // particle is visible" — the shortcut made this cull unreachable for exactly the
+        // systems worth culling, while the examined counters kept incrementing. The
+        // AABB scan below is bounded by the (capped) pool size and runs ≤2x per system
+        // per frame (draw cull + optional suppression).
 
         unsigned int const count = system->m_uParticleCount;
         if (count == 0) return false;  // idle systems go through the idle skip, never through a cull
@@ -434,13 +502,23 @@ namespace {
             CCPoint const rel(particles[i].pos);
             float const size = particles[i].size;
             if (!isFinite(rel.x) || !isFinite(rel.y) || !isFinite(size)) return false;
+            // startPos feeds the Relative correction below; a garbage value (e.g. after
+            // a live Grouped->Relative type switch) would produce a finite-but-wrong
+            // AABB. Fail open instead.
+            if (type == kCCPositionTypeRelative
+                && (!isFinite(particles[i].startPos.x) || !isFinite(particles[i].startPos.y))) {
+                return false;
+            }
 
             CCPoint const draw = (type == kCCPositionTypeRelative)
                 ? ccp(rel.x - (current.x - particles[i].startPos.x),
                       rel.y - (current.y - particles[i].startPos.y))
                 : rel;
 
-            float const pad = size > 0.f ? size * 0.5f : 0.f;
+            // Rotated particle quads reach size*sqrt(2)/2 per axis, not size/2; the old
+            // pad under-bounded by ~0.21*size and could clip a visible corner sliver of
+            // large rotated particles at the Aggressive margin.
+            float const pad = size > 0.f ? size * 0.7072f : 0.f;
             double const x0 = static_cast<double>(draw.x) - pad;
             double const x1 = static_cast<double>(draw.x) + pad;
             double const y0 = static_cast<double>(draw.y) - pad;
@@ -519,11 +597,18 @@ namespace {
                 if (type != GL_VERTEX_SHADER) continue;
                 GLint length = 0;
                 glGetShaderiv(shaders[i], GL_SHADER_SOURCE_LENGTH, &length);
+                // A bad-length first vertex shader used to return false immediately
+                // instead of looking at the next attached shader; skip instead. The
+                // authoritative length is the one glGetShaderSource itself returns
+                // (characters written, excluding the NUL), not GL_SHADER_SOURCE_LENGTH
+                // (which includes it and which some drivers report for discarded source).
                 if (length <= 0 || length > static_cast<GLint>(maxBytes)) {
-                    return false;
+                    continue;
                 }
-                glGetShaderSource(shaders[i], maxBytes, nullptr, out);
-                *outLength = length;
+                GLsizei actual = 0;
+                glGetShaderSource(shaders[i], maxBytes, &actual, out);
+                if (actual <= 0 || actual >= maxBytes) continue;
+                *outLength = actual;
                 return true;
             }
         }
@@ -540,6 +625,10 @@ namespace {
     // shader library) but never a shader that could displace geometry, and any doubt fails
     // open to the original draw.
     bool verifiablePassthroughProgram(CCSpriteBatchNode* batch) {
+        // Shader-source introspection is raw GL: never issue it without a confirmed
+        // OpenGL context (the batch eligibility gate already counts this case; this is
+        // belt-and-braces for any future caller).
+        if (!reborn::glFeaturesAllowed()) return false;
         CCGLProgram* program = batch->getShaderProgram();
         if (!program) return false;
         CCShaderCache* cache = CCShaderCache::sharedShaderCache();
@@ -547,7 +636,7 @@ namespace {
                                    : nullptr;
         if (!stock) return false;
         if (program == stock) return true;
-        if (!reborn::config().customShaderFilter) return false;
+        if (!g_flags.customShaderFilter) return false;
 
 #ifdef GEODE_IS_WINDOWS
         bool ok = false;
@@ -568,34 +657,85 @@ namespace {
 #endif
     }
 
-    // Checks that can be made before the child transform pass. The caller re-checks the quad
-    // count afterwards because updateTransform can grow the atlas.
-    bool batchFilterEligible(CCSpriteBatchNode* batch, CCTextureAtlas* atlas, unsigned int total) {
-        if (!atlas || total == 0 || total > kMaxFilterQuads) return false;
-        if (total > atlas->getCapacity()) return false;
-        if (!atlas->getQuads() || !atlas->getTexture()) return false;
-        if (atlas->m_pBuffersVBO[0] == 0 || atlas->m_pBuffersVBO[1] == 0) return false;
-        if (batch->m_bManualSortAllChildrenDirty) return false;
-        CCGridBase* grid = batch->getGrid();
-        if (grid && grid->isActive()) return false;
-        if (!verifiablePassthroughProgram(batch)) return false;
-        return g_batchScanBudget >= total;
+    // Why a batch was rejected by the filter, or None when eligible. Pre-v2.5.0 this was
+    // a bare bool: every gate fell through to the original draw invisibly, which is how
+    // "the optimization didn't work" shipped undiagnosed. Each reason has a counter.
+    enum class BatchReject : std::uint8_t {
+        None = 0, TooLarge, Capacity, NoAtlasData, Vbo, ManualSort, Grid, Program, Budget, Backend
+    };
+
+    char const* batchRejectName(BatchReject reject) {
+        switch (reject) {
+            case BatchReject::TooLarge: return "too-large (>16383 quads)";
+            case BatchReject::Capacity: return "over atlas capacity";
+            case BatchReject::NoAtlasData: return "no quad data/texture";
+            case BatchReject::Vbo: return "no vertex VBO";
+            case BatchReject::ManualSort: return "manual child sort pending";
+            case BatchReject::Grid: return "active grid";
+            case BatchReject::Program: return "unverifiable shader program";
+            case BatchReject::Budget: return "per-frame scan budget exhausted";
+            case BatchReject::Backend: return "backend not confirmed OpenGL";
+            default: return "eligible";
+        }
     }
 
-    // Returns the number of quads written to `indices`, or `total` when the projection is not
-    // screen-space (fail open). The caller has already checked the budget and the quad count.
+    // One warning per reason per session: a tester grepping the log after 30 seconds gets
+    // the funnel immediately, without needing the Detailed overlay.
+    void noteBatchRejectOnce(BatchReject reject, unsigned int total) {
+        static bool seen[10] = {};
+        int const idx = static_cast<int>(reject);
+        if (idx <= 0 || idx > 9 || seen[idx]) return;
+        seen[idx] = true;
+        log::warn(
+            "Minimum Reborn: batch filter ineligible ({}), batch of {} quads drawn unfiltered "
+            "(first occurrence this session)",
+            batchRejectName(reject), total
+        );
+    }
+
+    // Checks that can be made before the child transform pass. The caller re-checks the quad
+    // count afterwards because updateTransform can grow the atlas.
+    BatchReject batchFilterEligible(CCSpriteBatchNode* batch, CCTextureAtlas* atlas, unsigned int total) {
+        // Raw-GL submission requires a confirmed OpenGL context. On stock GD 2.2081 this
+        // latches OpenGL within the first drawn frames; until then (and under any
+        // non-GL backend) batches draw untouched and this counter says so.
+        if (!reborn::glFeaturesAllowed()) return BatchReject::Backend;
+        if (!atlas) return BatchReject::NoAtlasData;
+        if (total == 0 || total > kMaxFilterQuads) return BatchReject::TooLarge;
+        if (total > atlas->getCapacity()) return BatchReject::Capacity;
+        if (!atlas->m_pQuads || !atlas->getTexture()) return BatchReject::NoAtlasData;
+        // Only VBO[0] (vertices) is required: the filtered and compact draws bind it plus
+        // their own index source and never touch VBO[1]. Requiring [1] (pre-v2.5.0) could
+        // reject every batch on a fork that keeps indices client-side.
+        if (atlas->m_pBuffersVBO[0] == 0) return BatchReject::Vbo;
+        if (batch->m_bManualSortAllChildrenDirty) return BatchReject::ManualSort;
+        CCGridBase* grid = batch->getGrid();
+        if (grid && grid->isActive()) return BatchReject::Grid;
+        if (!verifiablePassthroughProgram(batch)) return BatchReject::Program;
+        if (g_batchScanBudget < total) return BatchReject::Budget;
+        return BatchReject::None;
+    }
+
+    // Sentinel for "projection unusable, scan not performed" (fail open to whole draw).
+    // Distinct from returning `total` so the caller can COUNT it: pre-v2.5.0 a permanent
+    // non-screen projection looked exactly like "scanning, culling nothing".
+    constexpr unsigned int kFilterAborted = static_cast<unsigned int>(-1);
+
+    // Returns the number of quads written to `indices`, or kFilterAborted when the
+    // projection is not screen-space (fail open). The caller has already checked the
+    // budget and the quad count.
     unsigned int filterBatchQuads(CCTextureAtlas* atlas, unsigned int total, GLushort* indices) {
         kmMat4 projection{};
         kmMat4 modelview{};
         kmGLGetMatrix(KM_GL_PROJECTION, &projection);
         kmGLGetMatrix(KM_GL_MODELVIEW, &modelview);
-        if (!projectionIsScreenSpace(projection)) return total;
+        if (!projectionIsScreenSpace(projection)) return kFilterAborted;
 
         kmMat4 mvp{};
         kmMat4Multiply(&mvp, &projection, &modelview);
 
-        ccV3F_C4B_T2F_Quad const* quads = atlas->getQuads();
-        if (!quads) return total;
+        ccV3F_C4B_T2F_Quad const* quads = atlas->m_pQuads;
+        if (!quads) return kFilterAborted;
 
         unsigned int kept = 0;
         for (unsigned int i = 0; i < total; ++i) {
@@ -647,14 +787,22 @@ namespace {
                 bool const outside =
                     maxX < -1.0 - kFilterNdcMargin || minX > 1.0 + kFilterNdcMargin ||
                     maxY < -1.0 - kFilterNdcMargin || minY > 1.0 + kFilterNdcMargin;
-                // The quad is a parallelogram (tl, bl, tr, br). Collinear edges mean no
-                // pixels; GD's hidden objects are four identical corners.
+                // Drop only when BOTH triangles are degenerate. The old single cross
+                // product (bl-tl)x(tr-tl) assumed a parallelogram (true for batch sprite
+                // quads, and GD's hidden objects are four identical corners); testing
+                // both triangles is correct for arbitrary quads and costs one cross.
                 double const ax = ndcX[1] - ndcX[0];
                 double const ay = ndcY[1] - ndcY[0];
                 double const bx = ndcX[2] - ndcX[0];
                 double const by = ndcY[2] - ndcY[0];
-                double const area = std::fabs(ax * by - ay * bx);
-                if (outside || area < 1e-12) continue;
+                double const area1 = std::fabs(ax * by - ay * bx);
+                // Second rendered triangle is (br, tr, bl): indices (3, 2, 1).
+                double const cx = ndcX[2] - ndcX[3];
+                double const cy = ndcY[2] - ndcY[3];
+                double const dx = ndcX[1] - ndcX[3];
+                double const dy = ndcY[1] - ndcY[3];
+                double const area2 = std::fabs(cx * dy - cy * dx);
+                if (outside || (area1 < 1e-12 && area2 < 1e-12)) continue;
             }
 
             GLushort const base = static_cast<GLushort>(i * 4);
@@ -684,6 +832,18 @@ namespace {
         ccGLBindTexture2D(texture->getName());
 
         reborn::uploadAtlasVerticesIfDirty(atlas, total);
+
+        // The client-index draw below assumes the compatibility profile with VAO 0 as
+        // the (unused) bound array object, like stock GD-Windows. If a VAO were ever
+        // bound, setupAtlasVertexAttribs' glVertexAttribPointer calls and the
+        // element-buffer unbind would write into THAT VAO and corrupt later draws.
+        // Park VAO 0 around the setup+draw and restore afterwards; a no-op (one query)
+        // on GD's actual non-VAO build.
+        constexpr GLint kGlVertexArrayBinding = 0x8074;
+        GLint boundVao = 0;
+        glGetIntegerv(kGlVertexArrayBinding, &boundVao);
+        if (boundVao != 0) glBindVertexArray(0);
+
         reborn::setupAtlasVertexAttribs(atlas);
 
         // With no element buffer bound, the pointer addresses client memory. That is legal in
@@ -693,7 +853,143 @@ namespace {
 
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        if (boundVao != 0) glBindVertexArray(static_cast<GLuint>(boundVao));
         CC_INCREMENT_GL_DRAWS(1);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Compact-upload batch draw (opt-in, compact-batch-upload, off by default)
+    // ---------------------------------------------------------------------------------------
+    // The filtered draw above still uploads the ENTIRE atlas vertex buffer whenever the
+    // atlas is dirty (96 bytes x total), even if most quads were filtered out. This path
+    // instead copies only the kept quads into a mod-owned staging buffer and uploads
+    // 96 x kept bytes to a mod-owned ring VBO, drawing with a pre-generated sequential
+    // index buffer (the pattern depends only on `kept`, never on WHICH quads survived,
+    // so it is generated once and never rewritten — no buffer-reuse hazard on it).
+    //
+    // Dirty-flag rule (the subtle part): this path NEVER clears atlas->m_bDirty and never
+    // touches the atlas VBO. Clearing the flag without uploading would poison the next
+    // whole-batch draw, which trusts !dirty == in-sync. Leaving it set is always safe:
+    // the next atlas-VBO consumer re-uploads the full range itself. The kept-set changes
+    // with the camera every frame, so there is no cross-frame validity to exploit in v1:
+    // every compact draw recopies + re-uploads. Callers gate on dirty-after-pass so a
+    // clean atlas (where the filtered path uploads nothing) never takes this path.
+    constexpr unsigned int kCompactMinCulledQuads = 32;
+    constexpr unsigned int kCompactRingSlots = 4;
+
+    ccV3F_C4B_T2F_Quad g_compactStaging[kMaxFilterQuads];
+    GLushort g_compactIndexPattern[kMaxFilterQuads * 6];
+
+    struct CompactSlot {
+        GLuint vbo = 0;
+        unsigned int capacityQuads = 0;
+    };
+    CompactSlot g_compactSlots[kCompactRingSlots];
+    unsigned int g_compactNextSlot = 0;
+    GLuint g_compactIndexBuffer = 0;
+    bool g_compactIndexPatternFilled = false;
+    bool g_compactFailed = false;  // latched: buffer creation failed under a live context
+
+    // Ensures the sequential index EBO exists and the ring slot for this draw has room.
+    // On failure returns false with nothing left bound (caller falls back to the
+    // filtered draw in the same setup state). The slot is only ADVANCED after a
+    // successful submit in drawCompactAtlas.
+    bool ensureCompactBuffers(unsigned int kept, unsigned int& slotIndex) {
+        if (g_compactFailed) return false;
+        slotIndex = g_compactNextSlot;
+        CompactSlot& slot = g_compactSlots[slotIndex];
+
+        if (!g_compactIndexBuffer) {
+            if (!g_compactIndexPatternFilled) {
+                for (unsigned int i = 0; i < kMaxFilterQuads; ++i) {
+                    GLushort* out = g_compactIndexPattern + i * 6;
+                    GLushort const base = static_cast<GLushort>(i * 4);
+                    out[0] = base;
+                    out[1] = static_cast<GLushort>(base + 1);
+                    out[2] = static_cast<GLushort>(base + 2);
+                    out[3] = static_cast<GLushort>(base + 3);
+                    out[4] = static_cast<GLushort>(base + 2);
+                    out[5] = static_cast<GLushort>(base + 1);
+                }
+                g_compactIndexPatternFilled = true;
+            }
+            glGenBuffers(1, &g_compactIndexBuffer);
+            if (!g_compactIndexBuffer) {
+                g_compactFailed = true;
+                log::warn("Minimum Reborn: compact index buffer creation failed; compact path disabled this session");
+                return false;
+            }
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_compactIndexBuffer);
+            glBufferData(
+                GL_ELEMENT_ARRAY_BUFFER,
+                static_cast<GLsizeiptr>(sizeof(g_compactIndexPattern)),
+                g_compactIndexPattern, GL_STATIC_DRAW
+            );
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        }
+
+        if (!slot.vbo) {
+            glGenBuffers(1, &slot.vbo);
+            if (!slot.vbo) {
+                g_compactFailed = true;
+                log::warn("Minimum Reborn: compact vertex buffer creation failed; compact path disabled this session");
+                return false;
+            }
+        }
+        if (kept > slot.capacityQuads) {
+            glBindBuffer(GL_ARRAY_BUFFER, slot.vbo);
+            glBufferData(
+                GL_ARRAY_BUFFER,
+                static_cast<GLsizeiptr>(sizeof(ccV3F_C4B_T2F_Quad) * kept),
+                nullptr, GL_STREAM_DRAW
+            );
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            slot.capacityQuads = kept;
+        }
+        return true;
+    }
+
+    enum class CompactResult { Submitted, FellBack };
+
+    // Draws the kept quads (selected by `indices` into the atlas, atlas order preserved)
+    // from the compact staging upload. Caller has already run CC_NODE_DRAW_SETUP + blend,
+    // exactly like the filtered path. FellBack guarantees nothing was drawn and no GL
+    // state is left bound beyond what the caller's setup already established.
+    CompactResult drawCompactAtlas(
+        CCTextureAtlas* atlas, unsigned int kept, GLushort const* indices
+    ) {
+        if (!atlas || kept == 0 || kept > kMaxFilterQuads) return CompactResult::FellBack;
+        CCTexture2D* texture = atlas->getTexture();
+        if (!texture || !atlas->m_pQuads) return CompactResult::FellBack;
+
+        unsigned int slotIndex = 0;
+        if (!ensureCompactBuffers(kept, slotIndex)) return CompactResult::FellBack;
+        CompactSlot& slot = g_compactSlots[slotIndex];
+
+        ccV3F_C4B_T2F_Quad const* quads = atlas->m_pQuads;
+        for (unsigned int j = 0; j < kept; ++j) {
+            g_compactStaging[j] = quads[indices[j * 6] >> 2];
+        }
+
+        ccGLBindTexture2D(texture->getName());
+        glBindBuffer(GL_ARRAY_BUFFER, slot.vbo);
+        glBufferSubData(
+            GL_ARRAY_BUFFER, 0,
+            static_cast<GLsizeiptr>(sizeof(ccV3F_C4B_T2F_Quad) * kept),
+            g_compactStaging
+        );
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+        reborn::setupVertexAttribsForBuffer(slot.vbo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_compactIndexBuffer);
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(kept * 6), GL_UNSIGNED_SHORT, nullptr);
+
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        CC_INCREMENT_GL_DRAWS(1);
+
+        g_compactNextSlot = (slotIndex + 1) % kCompactRingSlots;
+        return CompactResult::Submitted;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -822,9 +1118,32 @@ namespace {
 
     // Called from renderFrameEnd(); cheap when disabled (one bool + one clock read per frame).
     // Returns the window's deltas so the caller can publish them once the flush ran.
+    void traceResetWindow() {
+        for (auto& entry : g_trace) entry = TraceEntry{};
+        g_traceBinds = 0;
+        g_traceRedundant = 0;
+        g_traceBatches = 0;
+        g_traceBatchBinds = 0;
+        g_traceMaxBatchBinds = 0;
+        g_traceUntracked = 0;
+        g_traceVisibility = TraceTiming{};
+        g_traceEditorVisibility = TraceTiming{};
+        g_traceShaderLayer = TraceTiming{};
+        g_traceShaderVisit = TraceTiming{};
+        g_traceBatchScanNs = 0;
+        g_traceBatchScanQuads = 0;
+        g_traceBatchScans = 0;
+    }
+
     TraceFlush traceMaybeFlush(std::chrono::steady_clock::time_point now) {
         TraceFlush out;
-        if (!reborn::config().shaderTrace) return out;
+        if (!g_flags.shaderTrace) {
+            // Clear instead of early-returning with stale state: pre-v2.5.0 the window
+            // survived across an off->on toggle and resurfaced as a phantom flush.
+            traceResetWindow();
+            g_traceLastFlush = now;
+            return out;
+        }
         if (now - g_traceLastFlush < kTraceWindow) return out;
         g_traceLastFlush = now;
 
@@ -861,20 +1180,7 @@ namespace {
             g_traceBatchScanQuads, g_traceBatchScans
         );
 
-        for (auto& entry : g_trace) entry = TraceEntry{};
-        g_traceBinds = 0;
-        g_traceRedundant = 0;
-        g_traceBatches = 0;
-        g_traceBatchBinds = 0;
-        g_traceMaxBatchBinds = 0;
-        g_traceUntracked = 0;
-        g_traceVisibility = TraceTiming{};
-        g_traceEditorVisibility = TraceTiming{};
-        g_traceShaderLayer = TraceTiming{};
-        g_traceShaderVisit = TraceTiming{};
-        g_traceBatchScanNs = 0;
-        g_traceBatchScanQuads = 0;
-        g_traceBatchScans = 0;
+        traceResetWindow();
         return out;
     }
 
@@ -905,32 +1211,31 @@ namespace {
         std::uint64_t batchFullyCulled = 0;  // batches with no visible quads
         std::uint64_t batchScans = 0;        // batches scanned
         std::uint64_t batchQuadsCulled = 0;  // individual quads removed
+        // Why-rejected funnel (see BatchReject) + scan outcomes, folded per frame.
+        std::uint64_t batchIneligTooLarge = 0;
+        std::uint64_t batchIneligCapacity = 0;
+        std::uint64_t batchIneligNoAtlasData = 0;
+        std::uint64_t batchIneligVbo = 0;
+        std::uint64_t batchIneligManualSort = 0;
+        std::uint64_t batchIneligGrid = 0;
+        std::uint64_t batchIneligProgram = 0;
+        std::uint64_t batchIneligBudget = 0;
+        std::uint64_t batchIneligBackend = 0;
+        std::uint64_t batchRegrownRejected = 0;
+        std::uint64_t batchProjectionRejected = 0;
+        std::uint64_t batchScansNoCull = 0;
+        std::uint64_t batchCompactDraws = 0;
+        std::uint64_t batchCompactQuads = 0;
+        std::uint64_t batchCompactBytesSaved = 0;
+        std::uint64_t batchCompactFallbacks = 0;
+        std::uint64_t backendBlocked = 0;
+        std::uint64_t viewInvalidFrames = 0;
         std::uint64_t particleSimsSuppressed = 0;
         std::uint64_t shaderTraceBinds = 0;
         std::uint64_t shaderTraceRedundant = 0;
     };
 
     HotCounts g_hot;
-
-    // Per-frame snapshot of the switches the draw hooks consult. Reading them costs one bool
-    // test per node instead of a config lookup plus several field reads, which matters
-    // because the sprite hook runs tens of thousands of times per frame. Everything is
-    // refreshed once in renderFrameBegin(), on the same thread that draws.
-    struct Flags {
-        bool any = false;
-        bool spriteFastPath = false;
-        bool sceneCull = false;
-        bool editorCull = false;
-        bool particleIdle = false;
-        bool particleCull = false;
-        bool editor = false;
-        bool batchCull = false;
-        double sceneMargin = 160.0;
-        double editorMargin = 160.0;
-        double particleMargin = 128.0;
-    };
-
-    Flags g_flags;
 
     void add(std::atomic<std::uint64_t>& target, std::uint64_t& source) {
         if (source == 0) return;
@@ -964,9 +1269,20 @@ namespace reborn {
 
     void renderFrameBegin() {
         ++g_frameId;
+        // Backend probe: cheap no-op once latched (first drawn frames only). Runs here,
+        // inside drawScene with the game's GL context current, before any hook below
+        // consults glFeaturesAllowed() this frame.
+        probeBackendIfNeeded();
         {
             auto const& c = config();
             bool const on = c.enabled && c.rendererOptimized;
+            // One cheap scene check per frame, shared by every draw hook and needed by
+            // the suppression snapshot below. The editor is a separate scene from
+            // PlayLayer; both use the same draw hooks, so the culling policy is selected
+            // here rather than by installing editor-only hooks.
+            bool const editorNow = LevelEditorLayer::get() != nullptr;
+            g_editorFrame = editorNow;
+            g_flags.editor = editorNow;
             g_flags.any = on && (c.spriteFastPath
                               || c.sceneCull != CullMode::Off
                               || (c.cullOffscreenParticles && c.particleCull != CullMode::Off)
@@ -979,25 +1295,35 @@ namespace reborn {
             g_flags.particleIdle = on && c.skipIdleParticles;
             g_flags.particleCull = on && c.cullOffscreenParticles && c.particleCull != CullMode::Off;
             g_flags.batchCull = on && c.batchCulling;
+            g_flags.customShaderFilter = on && c.customShaderFilter;
+            g_flags.gpuBatchCull = on && c.gpuBatchCull;
+            g_flags.compactBatch = on && c.compactBatchUpload;
+            // Diagnostic only; deliberately NOT gated on `on` (trace hooks have always
+            // run independent of the master switch, and they change no behavior).
+            g_flags.shaderTrace = c.shaderTrace;
+            // Suppression is fully gated HERE (pre-v2.5.0 the update hook read config()
+            // directly and froze simulation even in Engine mode, with the gameplay
+            // margin in the editor, and margin 0 when the cull mode was Off).
+            g_flags.particleSuppress = on && c.particleSuppression
+                && (editorNow
+                        ? (c.editorCulling && c.editorCull != CullMode::Off)
+                        : (c.cullOffscreenParticles && c.particleCull != CullMode::Off));
             g_flags.sceneMargin = c.sceneCullMargin;
             g_flags.editorMargin = c.editorCullMargin;
             g_flags.particleMargin = c.particleCullMargin;
+            g_flags.suppressMargin = editorNow ? c.editorCullMargin : c.particleCullMargin;
         }
         g_frameCreatedBase = counters().particleSystemsCreated.load(std::memory_order_relaxed);
         // Each frame gets a fresh batch-scan budget; the previous frame's spend does not
         // carry over, so one huge level cannot starve the next.
         g_batchScanBudget = kBatchScanBudget;
-        // One cheap scene check per frame, shared by every draw hook. The editor is a
-        // separate scene from PlayLayer; both use the same draw hooks, so the culling
-        // policy is selected here rather than by installing editor-only hooks.
-        g_editorFrame = LevelEditorLayer::get() != nullptr;
-        g_flags.editor = g_editorFrame;
 
         // The visible rect lives in the scene's coordinate space, which is the space
         // convertToWorldSpace() reports into. If it is not usable, every test answers "draw".
         auto* director = CCDirector::get();
         if (!director) {
             g_view.valid = false;
+            ++g_hot.viewInvalidFrames;
             return;
         }
         CCSize const size = director->getVisibleSize();
@@ -1007,6 +1333,7 @@ namespace reborn {
                          && isFinite(origin.x) && isFinite(origin.y);
         if (!usable) {
             g_view.valid = false;
+            ++g_hot.viewInvalidFrames;
             return;
         }
         g_view.left = origin.x;
@@ -1036,6 +1363,24 @@ namespace reborn {
         add(c.batchFullyCulled, g_hot.batchFullyCulled);
         add(c.batchScans, g_hot.batchScans);
         add(c.batchQuadsCulled, g_hot.batchQuadsCulled);
+        add(c.batchIneligibleTooLarge, g_hot.batchIneligTooLarge);
+        add(c.batchIneligibleCapacity, g_hot.batchIneligCapacity);
+        add(c.batchIneligibleNoAtlasData, g_hot.batchIneligNoAtlasData);
+        add(c.batchIneligibleVbo, g_hot.batchIneligVbo);
+        add(c.batchIneligibleManualSort, g_hot.batchIneligManualSort);
+        add(c.batchIneligibleGrid, g_hot.batchIneligGrid);
+        add(c.batchIneligibleProgram, g_hot.batchIneligProgram);
+        add(c.batchIneligibleBudget, g_hot.batchIneligBudget);
+        add(c.batchIneligibleBackend, g_hot.batchIneligBackend);
+        add(c.batchRegrownRejected, g_hot.batchRegrownRejected);
+        add(c.batchProjectionRejected, g_hot.batchProjectionRejected);
+        add(c.batchScansNoCull, g_hot.batchScansNoCull);
+        add(c.batchCompactDraws, g_hot.batchCompactDraws);
+        add(c.batchCompactQuads, g_hot.batchCompactQuads);
+        add(c.batchCompactBytesSaved, g_hot.batchCompactBytesSaved);
+        add(c.batchCompactFallbacks, g_hot.batchCompactFallbacks);
+        add(c.backendBlocked, g_hot.backendBlocked);
+        add(c.viewInvalidFrames, g_hot.viewInvalidFrames);
         auto const flush = traceMaybeFlush(std::chrono::steady_clock::now());
         g_hot.shaderTraceBinds += flush.binds;
         g_hot.shaderTraceRedundant += flush.redundant;
@@ -1070,13 +1415,21 @@ struct SpriteDrawFastPath : Modify<SpriteDrawFastPath, CCSprite> {
     void draw() {
         if (g_flags.any) {
             if (g_flags.spriteFastPath) {
-                // The node's own opacity, not getDisplayedOpacity(): a review of the shader
-                // path pointed out that a program which reads only vColor.rgb, or an additive
-                // blend on a non-premultiplied texture, can still paint with vertex alpha 0.
-                // Zero local opacity is what has been measured in-game (1,830 skips per 10 s
-                // with no visual complaint), so the wider case stays out.
-                if (this->getOpacity() == 0
-                    || this->getScaleX() == 0.f || this->getScaleY() == 0.f) {
+                // Zero scale collapses the quad geometrically (safe under any program
+                // that keeps vertices where the transform puts them, stock included).
+                if (this->getScaleX() == 0.f || this->getScaleY() == 0.f) {
+                    ++g_hot.invisibleSprites;
+                    return;
+                }
+                // Own opacity 0, blend-guarded like the displayed-opacity case below
+                // (pre-v2.5.0 this branch was unconditional): with a premultiplied or
+                // additive GL_ONE source factor, vertex alpha 0 does NOT zero the
+                // contribution unless the program folds alpha into RGB (modifyRGB off),
+                // so an opacity-0 sprite can still paint. GL_SRC_ALPHA as the source
+                // factor multiplies the whole fragment color by alpha, which makes the
+                // skip provable. Displayed opacity includes cascading, so own==0 implies
+                // displayed==0 and this branch stays the cheap first check.
+                if (this->getOpacity() == 0 && this->getBlendFunc().src == GL_SRC_ALPHA) {
                     ++g_hot.invisibleSprites;
                     return;
                 }
@@ -1093,7 +1446,9 @@ struct SpriteDrawFastPath : Modify<SpriteDrawFastPath, CCSprite> {
                     return;
                 }
                 CCSize const size = this->getContentSize();
-                if (size.width <= 0.f || size.height <= 0.f) {
+                // Exactly zero only: a negative size (if ever set) produces a flipped
+                // quad with real area upstream, and NaN comparisons are false (draw).
+                if (size.width == 0.f || size.height == 0.f) {
                     ++g_hot.invisibleSprites;
                     return;
                 }
@@ -1128,16 +1483,24 @@ struct SpriteDrawFastPath : Modify<SpriteDrawFastPath, CCSprite> {
 // back to the original draw. See section 4 at the top of this file.
 struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
     void draw() {
-        if (g_flags.any) {
-            ++g_hot.batchDraws;
-            CCTextureAtlas* atlas = m_pobTextureAtlas;
-            if (!atlas) {
-                CCSpriteBatchNode::draw();
-                return;
-            }
+        // Denominator first, unconditionally: batch draws/quads are counted even in
+        // Engine mode and with the master switch off, so the overlay can always answer
+        // "did any batch reach this hook at all". (Pre-v2.5.0 these froze at 0 whenever
+        // g_flags.any was false, making Engine runs look batch-less.)
+        ++g_hot.batchDraws;
+        CCTextureAtlas* atlas = m_pobTextureAtlas;
+        if (!atlas) {
+            bool const traceNoAtlas = g_flags.shaderTrace;
+            if (traceNoAtlas) traceNoteBatchStart();
+            CCSpriteBatchNode::draw();
+            if (traceNoAtlas) traceNoteBatchEnd();
+            return;
+        }
 
-            unsigned int total = atlas->getTotalQuads();
-            g_hot.batchQuads += total;
+        unsigned int total = atlas->getTotalQuads();
+        g_hot.batchQuads += total;
+
+        if (g_flags.any) {
             // Empty batches are common while effects expire. The original draw would bind
             // the program and texture and then submit zero quads; skipping that changes
             // no pixels and no state anyone reads afterwards (draw(), not visit()).
@@ -1146,10 +1509,33 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                 return;
             }
 
-            if (g_flags.batchCull && batchFilterEligible(this, atlas, total)) {
+            BatchReject const reject = g_flags.batchCull
+                ? batchFilterEligible(this, atlas, total)
+                : BatchReject::None;
+            if (g_flags.batchCull && reject != BatchReject::None) {
+                noteBatchRejectOnce(reject, total);
+                switch (reject) {
+                    case BatchReject::TooLarge: ++g_hot.batchIneligTooLarge; break;
+                    case BatchReject::Capacity: ++g_hot.batchIneligCapacity; break;
+                    case BatchReject::NoAtlasData: ++g_hot.batchIneligNoAtlasData; break;
+                    case BatchReject::Vbo: ++g_hot.batchIneligVbo; break;
+                    case BatchReject::ManualSort: ++g_hot.batchIneligManualSort; break;
+                    case BatchReject::Grid: ++g_hot.batchIneligGrid; break;
+                    case BatchReject::Program: ++g_hot.batchIneligProgram; break;
+                    case BatchReject::Budget: ++g_hot.batchIneligBudget; break;
+                    case BatchReject::Backend:
+                        ++g_hot.batchIneligBackend;
+                        ++g_hot.backendBlocked;
+                        break;
+                    default: break;
+                }
+            }
+            else if (g_flags.batchCull) {
                 // The original draw runs this pass immediately before it submits. It has to
                 // run before the scan so the vertex data describes this frame; the pass is
                 // dirty-flag guarded, so the original would not repeat real work.
+                bool const dirtyBeforePass = atlas->m_bDirty;
+                (void)dirtyBeforePass;
                 CCArray* children = getChildren();
                 if (children && children->count() > 0) {
                     for (CCSprite* child : getChildrenExt<CCSprite>()) {
@@ -1162,10 +1548,15 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                     ++g_hot.emptyBatches;
                     return;
                 }
+                // Dirty state the ORIGINAL draw would act on this frame. Captured here,
+                // before the GPU block below (which uploads and clears it), for the
+                // compact path's gate.
+                bool const dirtyAfterPass = atlas->m_bDirty;
                 // The pass can grow the atlas. Re-check every bound before indexing, and
                 // draw whole if the grown batch does not fit the remaining scan budget.
                 if (total > kMaxFilterQuads || total > atlas->getCapacity()
                     || total > g_batchScanBudget) {
+                    ++g_hot.batchRegrownRejected;
                     drawWholeBatch();
                     return;
                 }
@@ -1177,7 +1568,7 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                 // failure falls back to the CPU filter below with nothing drawn and no
                 // GL state left bound. The CPU path re-uploads nothing (the dirty flag was
                 // cleared above).
-                if (reborn::config().gpuBatchCull && total > kGpuBatchCullMinQuads) {
+                if (g_flags.gpuBatchCull && total > kGpuBatchCullMinQuads) {
                     CC_NODE_DRAW_SETUP();
                     ccGLBlendFunc(m_blendFunc.src, m_blendFunc.dst);
                     reborn::uploadAtlasVerticesIfDirty(atlas, total);
@@ -1190,7 +1581,7 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                 }
                 ++g_hot.batchScans;
                 unsigned int kept = 0;
-                if (reborn::config().shaderTrace) {
+                if (g_flags.shaderTrace) {
                     auto const scanStart = std::chrono::steady_clock::now();
                     kept = filterBatchQuads(atlas, total, g_filterIndices);
                     auto const scanTime = std::chrono::steady_clock::now() - scanStart;
@@ -1204,7 +1595,13 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                     kept = filterBatchQuads(atlas, total, g_filterIndices);
                 }
 
+                if (kept == kFilterAborted) {
+                    ++g_hot.batchProjectionRejected;
+                    drawWholeBatch();
+                    return;
+                }
                 if (kept >= total) {
+                    ++g_hot.batchScansNoCull;
                     drawWholeBatch();
                     return;
                 }
@@ -1213,34 +1610,61 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                 g_hot.batchQuadsCulled += total - kept;
                 if (kept == 0) {
                     ++g_hot.batchFullyCulled;
-                    // No GL work at all. The atlas dirty flag stays set, so the next draw
-                    // that needs the buffer uploads the full vertex range normally.
+                    // No GL work at all. The atlas dirty flag stays set (unless the GPU
+                    // attempt above already uploaded), so the next draw that needs the
+                    // buffer uploads the full vertex range normally.
                     return;
                 }
 
-                bool const traceDraw = reborn::config().shaderTrace;
+                bool const traceDraw = g_flags.shaderTrace;
                 if (traceDraw) traceNoteBatchStart();
                 CC_NODE_DRAW_SETUP();
                 ccGLBlendFunc(m_blendFunc.src, m_blendFunc.dst);
-                drawFilteredAtlas(atlas, total, kept, g_filterIndices);
+                // Compact upload: only when the original would have uploaded the whole
+                // atlas anyway (dirty), at least half the quads were culled, and enough
+                // quads were culled to amortize the staging copy. Any refusal falls back
+                // to the filtered draw below in the same setup state.
+                bool const tryCompact = g_flags.compactBatch
+                    && dirtyAfterPass
+                    && kept * 2 <= total
+                    && (total - kept) >= kCompactMinCulledQuads;
+                bool submittedCompact = false;
+                if (tryCompact) {
+                    submittedCompact = drawCompactAtlas(atlas, kept, g_filterIndices)
+                        == CompactResult::Submitted;
+                    if (submittedCompact) {
+                        ++g_hot.batchCompactDraws;
+                        g_hot.batchCompactQuads += kept;
+                        g_hot.batchCompactBytesSaved +=
+                            96ull * (total - kept) + 12ull * kept;
+                    }
+                    else {
+                        ++g_hot.batchCompactFallbacks;
+                    }
+                }
+                if (!submittedCompact) {
+                    drawFilteredAtlas(atlas, total, kept, g_filterIndices);
+                }
                 if (traceDraw) traceNoteBatchEnd();
                 return;
             }
         }
 
-        bool const trace = reborn::config().shaderTrace;
+        bool const trace = g_flags.shaderTrace;
         if (trace) traceNoteBatchStart();
         CCSpriteBatchNode::draw();
         if (trace) traceNoteBatchEnd();
     }
 
 private:
+    // Whole-batch draw via the ORIGINAL function (setup + blend + its own updateTransform
+    // pass + drawQuads), not a hand-rolled replica: the manual pass above already ran, so
+    // the original's pass is a dirty-guarded no-op, and calling the original keeps this
+    // correct even if GD's batch draw grows extra steps the replica would miss.
     void drawWholeBatch() {
-        bool const trace = reborn::config().shaderTrace;
+        bool const trace = g_flags.shaderTrace;
         if (trace) traceNoteBatchStart();
-        CC_NODE_DRAW_SETUP();
-        ccGLBlendFunc(m_blendFunc.src, m_blendFunc.dst);
-        m_pobTextureAtlas->drawQuads();
+        CCSpriteBatchNode::draw();
         if (trace) traceNoteBatchEnd();
     }
 };
@@ -1260,12 +1684,17 @@ struct ParticleDrawFastPath : Modify<ParticleDrawFastPath, CCParticleSystemQuad>
 
     void draw() {
         if (g_flags.any) {
-            // Same zero-pixel cases as the sprite fast-out: a system at zero opacity or zero
-            // scale cannot paint anything, so its full quad upload and GL state setup is
-            // wasted. Simulation still updates; only this draw submission is skipped. The
-            // inherited-opacity case is covered for sprites, whose binding exposes
-            // getDisplayedOpacity; CCNode's binding here does not.
-            if (this->getOpacity() == 0 || this->getScaleX() == 0.f || this->getScaleY() == 0.f) {
+            // Zero scale collapses every quad geometrically. Zero opacity is gated on
+            // the particle fast-path switch (particleIdle snapshot): pre-v2.5.0 it fired
+            // whenever ANY feature was on, could not be disabled independently, and had
+            // no blend guard (an alpha-ignoring additive/custom system at opacity 0
+            // could still paint; same class as the sprite case). Simulation still
+            // updates either way; only this draw submission is skipped.
+            if (this->getScaleX() == 0.f || this->getScaleY() == 0.f) {
+                ++g_hot.particleInvisibleSkipped;
+                return;
+            }
+            if (g_flags.particleIdle && this->getOpacity() == 0) {
                 ++g_hot.particleInvisibleSkipped;
                 return;
             }
@@ -1301,7 +1730,9 @@ struct ParticleDrawFastPath : Modify<ParticleDrawFastPath, CCParticleSystemQuad>
 struct ShaderBindTrace : Modify<ShaderBindTrace, CCGLProgram> {
     void use() {
 #ifdef GEODE_IS_WINDOWS
-        if (reborn::config().shaderTrace) {
+        // The GL_CURRENT_PROGRAM query is raw GL: only issue it with a confirmed
+        // OpenGL context. CPU bind counting/timings stay backend-agnostic.
+        if (g_flags.shaderTrace && reborn::glFeaturesAllowed()) {
             GLint bound = 0;
             glGetIntegerv(GL_CURRENT_PROGRAM, &bound);
             bool const redundant = bound > 0 && static_cast<GLuint>(bound) == this->getProgram();
@@ -1320,14 +1751,14 @@ struct ShaderBindTrace : Modify<ShaderBindTrace, CCGLProgram> {
 // unchanged. Off by default.
 struct ParticleSystemSuppress : Modify<ParticleSystemSuppress, CCParticleSystem> {
     void update(float dt) {
-        auto const& cfg = reborn::config();
-        if (cfg.enabled && cfg.particleSuppression) {
-            tCCPositionType const type = this->getPositionType();
-            if (type != kCCPositionTypeFree
-                && particleOffScreen(this, cfg.particleCullMargin)) {
-                ++g_hot.particleSimsSuppressed;
-                return;
-            }
+        // Fully gated by the per-frame snapshot (enabled + Optimized + setting + the
+        // active scene's cull policy + margin). Pre-v2.5.0 this read config() directly
+        // and froze simulation even in Engine mode, used margin 0 when the cull mode
+        // was Off, and used the gameplay margin in the editor. particleOffScreen itself
+        // keeps the Free/batched fail-opens.
+        if (g_flags.particleSuppress && particleOffScreen(this, g_flags.suppressMargin)) {
+            ++g_hot.particleSimsSuppressed;
+            return;
         }
         CCParticleSystem::update(dt);
     }
@@ -1338,7 +1769,7 @@ struct ParticleSystemSuppress : Modify<ParticleSystemSuppress, CCParticleSystem>
 // function. These are CPU times, not GPU times, and no behavior depends on them.
 struct TracePlayLayerVisibility : Modify<TracePlayLayerVisibility, PlayLayer> {
     void updateVisibility(float dt) {
-        if (!reborn::config().shaderTrace) {
+        if (!g_flags.shaderTrace) {
             PlayLayer::updateVisibility(dt);
             return;
         }
@@ -1350,7 +1781,7 @@ struct TracePlayLayerVisibility : Modify<TracePlayLayerVisibility, PlayLayer> {
 
 struct TraceEditorVisibility : Modify<TraceEditorVisibility, LevelEditorLayer> {
     void updateVisibility(float dt) {
-        if (!reborn::config().shaderTrace) {
+        if (!g_flags.shaderTrace) {
             LevelEditorLayer::updateVisibility(dt);
             return;
         }
@@ -1362,7 +1793,7 @@ struct TraceEditorVisibility : Modify<TraceEditorVisibility, LevelEditorLayer> {
 
 struct TraceShaderLayerUpdate : Modify<TraceShaderLayerUpdate, GJBaseGameLayer> {
     void updateShaderLayer(float dt) {
-        if (!reborn::config().shaderTrace) {
+        if (!g_flags.shaderTrace) {
             GJBaseGameLayer::updateShaderLayer(dt);
             return;
         }
@@ -1374,7 +1805,7 @@ struct TraceShaderLayerUpdate : Modify<TraceShaderLayerUpdate, GJBaseGameLayer> 
 
 struct TraceShaderLayerVisit : Modify<TraceShaderLayerVisit, ShaderLayer> {
     void visit() {
-        if (!reborn::config().shaderTrace) {
+        if (!g_flags.shaderTrace) {
             ShaderLayer::visit();
             return;
         }

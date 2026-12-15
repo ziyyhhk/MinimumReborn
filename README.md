@@ -4,7 +4,7 @@ A rendering-focused optimization mod for Geometry Dash 2.2081, built with C++20 
 Geode SDK. It is a successor to [Minimum](https://github.com/ziyyhhk/Minimum), with the
 render path as the main subject rather than a settings collection.
 
-**Status: v2.3.2.** The measured runtime evidence in this
+**Status: v2.5.0.** The measured runtime evidence in this
 README and in `DEVELOPMENT_REPORT.md` - the Engine vs Optimized A/B table and the skip counts -
 comes from earlier in-game runs on a Windows laptop, not from estimates. Those runs predate the
 per-quad batch filter, so they do not measure the current build. The custom panel was
@@ -12,9 +12,14 @@ per-quad batch filter, so they do not measure the current build. The custom pane
 pause menu's MR button opens directly. v2.3.1 shipped the per-quad batch filter, the
 custom-shader filter and the GPU compute batch filter as the first release since v2.3.0; it
 also shipped a crash in the GPU compute batch filter (DEP violation, fixed in v2.3.2 - do not
-use v2.3.1 with GPU Batch Filter enabled). v2.3.2 is a crash hotfix on top of v2.3.1. The game
-has **not been launched or played** with the GPU Batch Filter; the FPS impact of the batch
-filters and of the GPU frame-time line is **not measured**.
+use v2.3.1 with GPU Batch Filter enabled). v2.5.0 is the audit-and-fix release: profile
+settings no longer revert on every launch, every batch-filter rejection is counted and
+logged, the GPU timer ring and GPU-cull latches are fixed, particle/sprite cull correctness
+bugs are fixed, a compact-upload batch path and an honest render-backend request/detection
+feature are added (GD 2.2081 Windows is OpenGL-only; see section 17). The game has
+**not been launched or played** with v2.5.0 yet; the FPS impact of the batch
+filters, the compact path and the GPU frame-time line is **not measured**. At the default
+60 FPS cap no draw-path mod can raise the FPS number — see sections 9/10 and 17.
 
 ## What it does
 
@@ -744,3 +749,67 @@ on `main` as v2.4.0 and v2.4.1 (the per-quad batch filter, the custom-shader fil
 tighter live-particle world-rectangle cull, the 65,536-quad scan budget) plus this GPU path.
 The 2.4.x line was never published, so the release sequence continues from 2.3.0. The version
 2.4.1 was set to 2.3.1 deliberately.
+
+## 17. v2.5.0 - why "optimization" felt like nothing, and what changed
+
+Twenty parallel audits (code, cocos2d-x 2.2.1 originals, Geode 5.11.2 headers, GD 2.2081
+bindings, community research) converged on three stacked causes. All three are fixed or
+made visible in this release; none of them is physics, input, or the FPS cap.
+
+**Cause 1: the savings were structurally tiny on the test level.** GD caps in-level
+rendering (60 by default): while the cap holds, average frame time is 16.67 ms in *every*
+mode, so "no FPS gain" is the predicted experience even with a perfect mod (section 10).
+Draw CPU was ~15% of that frame; the sprite fast-out removed ~2.5 zero-pixel draws/frame;
+scene/particle culls fired 0 times in Stereo Madness because GD's own visibility pass and
+batching already removed that work. The batch filter kept the same single draw call and
+uploaded the same full vertex buffer — only the index list shrank. Provably-correct skips
+remove provably near-zero GPU work. Real headroom lives in uncapped/high-refresh play on
+heavy levels (shader passes, whole-atlas uploads, particle simulation), which is what the
+compact path and the existing suppression hooks address.
+
+**Cause 2: the main path could silently never engage.** Every batch-filter gate (program
+byte-identity, shader-source readback, VBO presence, quad cap, scan budget...) fell through
+to the untouched draw with no counter, so `batch scans 0` was indistinguishable from
+working-but-nothing-to-cull. The program gate is the prime suspect on shader levels: it
+required the batch's program to be the shared-cache stock instance, or a vertex stage
+*byte-identical* to stock read back via `glGetShaderSource` — assumptions no in-game run had
+ever verified. v2.5.0 counts every rejection reason (`inelig prog/bud/large/other` on the
+Detailed overlay, first-occurrence warnings in the Geode log), drops the over-strict
+VBO[1] requirement, hardens the source read, and counts batches even in Engine mode so the
+denominator always exists. One 30-second run on your failing level now names the gate.
+
+**Cause 3: settings reverted at restart.** The profile marker is per-process memory, so
+every launch re-applied the named profile over your individual settings (the documented
+auto-Custom switch did not exist). Fixed with adopt-without-apply on first refresh plus a
+real setting-change listener. If you hand-tuned anything off Balanced before v2.5.0, those
+edits were already overwritten by the old build; re-apply them once on v2.5.0 and they stick.
+
+**Render backend (Force OpenGL / Vulkan / Direct3D 11).** GD 2.2081 on Windows has exactly
+one native backend — OpenGL via GLFW + GLEW (verified in the 2.2081 bindings and the Geode
+loader: no Vulkan/D3D symbols, no save key, no launch argument, no in-game selector; Steam
+lists "OpenGL 2.0 support" as the requirement). There is therefore nothing for a mod to
+force: `force-backend` records your request, the mod probes the real backend on the render
+thread (live GL context + `GL_VERSION`; DLL presence is never treated as proof), gates every
+raw-GL feature behind confirmed OpenGL so nothing can draw GL into a non-GL context, and
+reports requested-vs-detected in the log and overlay. Choosing Vulkan or Direct3D 11 logs
+that GD 2.2081 has no such backend and behaves as Auto — it will never display "Vulkan
+active". External `opengl32.dll` proxies (ANGLE/ReviANGLE-class) are the only route to
+Vulkan/D3D11 *under* GD; they sit outside Geode, need a restart to take effect, and when
+present still present a working GL context that detection accepts.
+
+**Compact Batch Upload (`compact-batch-upload`, experimental, off by default).** Attacks
+the one large byte stream the filter left untouched: when an atlas is dirty, the game
+uploads `total × 96` bytes per batch per frame. The compact path uploads only kept quads
+(`kept × 96`) from a mod-owned staging buffer through a small VBO ring, with atlas order
+preserved and the atlas dirty flag never cleared by this path. Gates: dirty this frame,
+kept ≤ 50%, ≥32 culled. Honest expectation: Stereo-Madness-class levels (~10 quads/batch)
+engage it ~never; dense levels are the target, and the `compact (saved N B)` overlay counter
+is the proof metric — bytes saved, not a promised FPS number.
+
+**Also fixed in v2.5.0** (each itemized in `CHANGELOG.md`): GPU timer ring (samples were
+discarded by re-beginning a pending query), GPU-cull `-1` sentinel + retryable latches +
+fixed-slot blend order + buffer orphaning, particle suppression snapshot gating +
+batch-node space guard + emitter-shortcut removal + rotated-pad correction, sprite
+blend-guarded opacity skip + σmax radius + memo position key, frame-gate frozen-dt replay
+and mixed-generation refresh, system-tuning success latching, and overlay denominators
+everywhere they were missing.

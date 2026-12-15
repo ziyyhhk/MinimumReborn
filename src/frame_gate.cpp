@@ -78,6 +78,12 @@ namespace {
         std::uint64_t seenSceneExamined = 0;
         std::uint64_t seenParticleExamined = 0;
         std::uint64_t seenEditorCulled = 0;
+        std::uint64_t seenEditorExamined = 0;
+        std::uint64_t seenInvisibleParticles = 0;
+        std::uint64_t seenBatchCulls = 0;
+        std::uint64_t seenBatchScans = 0;
+        std::uint64_t seenBatchQuadsCulled = 0;
+        bool throttledShown = false;
     };
 
     GateState& state() {
@@ -108,6 +114,9 @@ namespace {
         auto const spriteSkips = counters.invisibleSpriteDrawsSkipped.load(std::memory_order_relaxed);
         auto const idleSkips = counters.idleParticleDrawsSkipped.load(std::memory_order_relaxed);
         auto const offscreenSkips = counters.offscreenParticleDrawsSkipped.load(std::memory_order_relaxed);
+        // Invisible-particle skips (opacity/scale 0) are particle skips too; pre-v2.5.0
+        // they were published but excluded from this rate, understating the overlay.
+        auto const invisibleParticleSkips = counters.invisibleParticleDrawsSkipped.load(std::memory_order_relaxed);
         auto const capped = counters.particlePoolsCapped.load(std::memory_order_relaxed);
         auto const logicOnly = counters.framesLogicOnly.load(std::memory_order_relaxed);
 
@@ -115,7 +124,7 @@ namespace {
             static_cast<double>(spriteSkips - s.seenSpriteSkips) / span + 0.5
         ));
         counters.particleSkipsPerSec.store(static_cast<std::uint32_t>(
-            static_cast<double>(idleSkips + offscreenSkips - s.seenParticleSkips) / span + 0.5
+            static_cast<double>(idleSkips + offscreenSkips + invisibleParticleSkips - s.seenParticleSkips) / span + 0.5
         ));
         counters.cappedPerSec.store(static_cast<std::uint32_t>(
             static_cast<double>(capped - s.seenCapped) / span + 0.5
@@ -141,8 +150,36 @@ namespace {
             static_cast<double>(editorCulled - s.seenEditorCulled) / span + 0.5
         ));
         s.seenEditorCulled = editorCulled;
+
+        // Editor denominator: culled-per-second meant nothing without examined-per-second.
+        auto const editorExamined = counters.editorSpritesExamined.load(std::memory_order_relaxed)
+                                  + counters.editorParticlesExamined.load(std::memory_order_relaxed);
+        counters.editorExaminedPerSec.store(static_cast<std::uint32_t>(
+            static_cast<double>(editorExamined - s.seenEditorExamined) / span + 0.5
+        ));
+        s.seenEditorExamined = editorExamined;
+
+        // Batch rates. Pre-v2.5.0 the batch counters were session-cumulative totals only,
+        // so toggling batch-culling mid-session showed no delta on the overlay.
+        auto const batchCulls = counters.batchCulls.load(std::memory_order_relaxed);
+        auto const batchScans = counters.batchScans.load(std::memory_order_relaxed);
+        auto const batchQuadsCulled = counters.batchQuadsCulled.load(std::memory_order_relaxed);
+        counters.batchCullsPerSec.store(static_cast<std::uint32_t>(
+            static_cast<double>(batchCulls - s.seenBatchCulls) / span + 0.5
+        ));
+        counters.batchScansPerSec.store(static_cast<std::uint32_t>(
+            static_cast<double>(batchScans - s.seenBatchScans) / span + 0.5
+        ));
+        counters.batchQuadsCulledPerSec.store(static_cast<std::uint32_t>(
+            static_cast<double>(batchQuadsCulled - s.seenBatchQuadsCulled) / span + 0.5
+        ));
+        s.seenBatchCulls = batchCulls;
+        s.seenBatchScans = batchScans;
+        s.seenBatchQuadsCulled = batchQuadsCulled;
+
         s.seenSpriteSkips = spriteSkips;
-        s.seenParticleSkips = idleSkips + offscreenSkips;
+        s.seenParticleSkips = idleSkips + offscreenSkips + invisibleParticleSkips;
+        s.seenInvisibleParticles = invisibleParticleSkips;
         s.seenCapped = capped;
         s.seenLogicOnly = logicOnly;
         s.seenSceneCulled = sceneCulled;
@@ -170,7 +207,9 @@ namespace {
 
         // Adaptive particle cap (opt-in): looks at the same window, steps the pool size down
         // while drawn frames stay slow and relaxes it when they recover. Never touches timing.
-        if (measurable) {
+        // Gated on the same >=30-sample minimum as the bottleneck hint above: right after
+        // startup/resume a handful of frames must not step the cap on noise.
+        if (measurable && stats.size() >= 30) {
             reborn::noteFrameHealth(frameMs, reborn::config().targetFps, PlayLayer::get() != nullptr);
         }
         s.windowDrawn = 0;
@@ -204,16 +243,26 @@ struct RebornFrameGate : Modify<RebornFrameGate, CCDirector> {
         auto& s = state();
         auto& counters = reborn::counters();
 
-        // Starts the per-frame viewport snapshot, the transform cache generation and the
-        // particle spawn budget before anything can create or draw a node.
-        reborn::renderFrameBegin();
-
         Clock::time_point const now = Clock::now();
         double const rawDelta = std::chrono::duration<double>(now - s.last).count();
         s.last = now;
         double const wallDelta = std::min(rawDelta, 0.25);
 
-        reborn::refreshConfigIfDue(now);
+        // Refresh BEFORE renderFrameBegin so the Flags snapshot and every config() read
+        // this frame share one generation. (Pre-v2.5.0 Begin ran first: on every poll
+        // frame culling used stale flags while gating/timing used new values.)
+        // With No Additional Input Delay the refresh is deferred to the post-draw
+        // blocks below instead, keeping setting lookups out of the pre-input path; the
+        // next frame's snapshot then sees it with no mixed-generation frame. The
+        // setting-change listener also refreshes immediately on popup edits.
+        if (!reborn::config().noInputDelay) {
+            reborn::refreshConfigIfDue(now);
+        }
+
+        // Starts the per-frame viewport snapshot, the transform cache generation and the
+        // particle spawn budget before anything can create or draw a node.
+        reborn::renderFrameBegin();
+
         auto const& cfg = reborn::config();
 
         auto const totalFrames = this->getTotalFrames();
@@ -230,7 +279,28 @@ struct RebornFrameGate : Modify<RebornFrameGate, CCDirector> {
             s.windowDrawn = 0;
             s.windowAll = 0;
             s.lastDrawn = now;
+            s.accum = 0.0;
+            // Re-baseline EVERY seen* field, not just the scheduler: the others stayed
+            // stale across a suspend while fpsStart reset, so the next closeWindow divided
+            // pre-suspend deltas by a fresh ~0.5 s span (one-window telemetry spike).
             s.seenScheduler = counters.schedulerUpdates.load(std::memory_order_relaxed);
+            s.seenSpriteSkips = counters.invisibleSpriteDrawsSkipped.load(std::memory_order_relaxed);
+            s.seenParticleSkips = counters.idleParticleDrawsSkipped.load(std::memory_order_relaxed)
+                                + counters.offscreenParticleDrawsSkipped.load(std::memory_order_relaxed)
+                                + counters.invisibleParticleDrawsSkipped.load(std::memory_order_relaxed);
+            s.seenInvisibleParticles = counters.invisibleParticleDrawsSkipped.load(std::memory_order_relaxed);
+            s.seenCapped = counters.particlePoolsCapped.load(std::memory_order_relaxed);
+            s.seenLogicOnly = counters.framesLogicOnly.load(std::memory_order_relaxed);
+            s.seenSceneCulled = counters.sceneSpriteDrawsSkipped.load(std::memory_order_relaxed);
+            s.seenSceneExamined = counters.sceneSpritesExamined.load(std::memory_order_relaxed);
+            s.seenParticleExamined = counters.particleSystemsExamined.load(std::memory_order_relaxed);
+            s.seenEditorCulled = counters.editorSpriteDrawsSkipped.load(std::memory_order_relaxed)
+                               + counters.editorParticleDrawsSkipped.load(std::memory_order_relaxed);
+            s.seenEditorExamined = counters.editorSpritesExamined.load(std::memory_order_relaxed)
+                                 + counters.editorParticlesExamined.load(std::memory_order_relaxed);
+            s.seenBatchCulls = counters.batchCulls.load(std::memory_order_relaxed);
+            s.seenBatchScans = counters.batchScans.load(std::memory_order_relaxed);
+            s.seenBatchQuadsCulled = counters.batchQuadsCulled.load(std::memory_order_relaxed);
             reborn::frameStats().clear();
         }
         bool const measurable = totalFrames >= kSettleFrames && focused && !resumed;
@@ -248,9 +318,17 @@ struct RebornFrameGate : Modify<RebornFrameGate, CCDirector> {
                 interval = 1.0 / cfg.renderGateFps;
             }
         }
-        counters.throttled.store(cfg.enabled && cfg.backgroundThrottle && !focused);
+        bool const throttled = cfg.enabled && cfg.backgroundThrottle && !focused;
+        if (throttled != s.throttledShown) {
+            s.throttledShown = throttled;
+            counters.throttled.store(throttled);
+        }
 
+        // `resumed` forces a draw: after a >1 s gap the clamped wallDelta slice (0.25 s)
+        // would under-simulate a logic-only step, and calculateDeltaTime on the drawn
+        // frame re-anchors the game's own dt.
         bool const mustDraw = interval <= 0.0
+                           || resumed
                            || totalFrames < kSettleFrames
                            || this->getNextScene() != nullptr;
 
@@ -259,15 +337,22 @@ struct RebornFrameGate : Modify<RebornFrameGate, CCDirector> {
             if (s.accum < interval) {
                 // Logic-only frame: no clear, no scene visit, no swap. Physics and input
                 // processing still run on the scheduler's normal schedule.
+                // Pass this frame's own wall-clock slice, NOT getDeltaTime(): the drawn
+                // path's calculateDeltaTime is skipped here, so m_fDeltaTime is frozen at
+                // the last drawn frame's value and replaying it (pre-v2.5.0) amplified
+                // any hitch dt across every logic frame until the next draw.
                 if (!this->isPaused()) {
-                    this->getScheduler()->update(this->getDeltaTime());
+                    this->getScheduler()->update(static_cast<float>(wallDelta));
                 }
                 ++counters.framesLogicOnly;
                 reborn::renderFrameEnd();
                 if (cfg.noInputDelay) {
-                    // Aggregation and the foreground probe happen after the game's update.
-                    reborn::processHasForeground(Clock::now());
-                    closeWindow(Clock::now(), measurable);
+                    // Aggregation, the foreground probe and the deferred config refresh
+                    // happen after the game's update.
+                    Clock::time_point const afterUpdate = Clock::now();
+                    reborn::processHasForeground(afterUpdate);
+                    reborn::refreshConfigIfDue(afterUpdate);
+                    closeWindow(afterUpdate, measurable);
                     ++counters.deferredBookkeeping;
                 }
                 return;
@@ -292,7 +377,7 @@ struct RebornFrameGate : Modify<RebornFrameGate, CCDirector> {
         // cannot queue several frames ahead of the display and a click is not stuck behind
         // them. Placed after drawEnd, so the wait shows up in the frame-to-frame period and
         // not inside the mod's own draw time.
-        if (cfg.enabled && cfg.lowLatency) {
+        if (cfg.enabled && cfg.lowLatency && reborn::glFeaturesAllowed()) {
             Clock::time_point const drainStart = Clock::now();
             glFinish();
             Clock::time_point const drainEnd = Clock::now();
@@ -322,10 +407,11 @@ struct RebornFrameGate : Modify<RebornFrameGate, CCDirector> {
         s.lastDrawn = drawStart;
 
         if (cfg.noInputDelay) {
-            // Statistics, benchmark aggregation and the Win32 focus probe are all moved
-            // behind the game's scene draw. Nothing in this mod then runs before input
-            // processing or the scheduler update in a frame.
+            // Statistics, benchmark aggregation, the Win32 focus probe and the deferred
+            // config refresh are all moved behind the game's scene draw. Nothing in this
+            // mod then runs before input processing or the scheduler update in a frame.
             reborn::processHasForeground(drawEnd);
+            reborn::refreshConfigIfDue(drawEnd);
             closeWindow(drawEnd, measurable);
             ++counters.deferredBookkeeping;
         }

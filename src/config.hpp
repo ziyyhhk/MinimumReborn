@@ -10,8 +10,9 @@
 // The mod hooks functions that run thousands of times per frame (CCSprite::draw and
 // CCParticleSystemQuad::draw). Mod::getSettingValue does a string-keyed lookup and may
 // touch the setting store, so the hooks never read settings directly: they read this
-// plain snapshot. It is refreshed on load and about twice a second from the
-// CCDirector::drawScene hook, and immediately when the mod's own UI changes a setting.
+// plain snapshot. It is refreshed on load, about twice a second from the
+// CCDirector::drawScene hook, and immediately when any setting changes on the Geode
+// settings page (installSettingListener() in config.cpp).
 //
 // All writes happen on the main thread. The counters are atomics only so that a stray
 // log/read path can never observe a torn value.
@@ -29,6 +30,21 @@ namespace reborn {
     // Conservative uses a generous margin, Aggressive a small one. Off disables the test.
     enum class CullMode : std::uint8_t { Off = 0, Conservative, Aggressive };
 
+    // Player-requested render backend (the `force-backend` setting). This is a *request
+    // recorded for the next launch*, not a switch Minimum Reborn can flip: Geometry Dash
+    // 2.2081 on Windows ships exactly one backend (OpenGL via GLFW/GLEW) — there is no
+    // Vulkan or Direct3D 11 backend in the game to select. Vulkan/Direct3D 11 therefore
+    // behave as Auto and are reported honestly (log + overlay), never claimed active.
+    // The only way those APIs can appear under GD is an external opengl32.dll proxy
+    // (e.g. ANGLE) placed next to the executable before launch, outside this mod.
+    enum class ForceBackend : std::uint8_t { Auto = 0, OpenGL, Vulkan, Direct3D11 };
+
+    // Backend actually detected at runtime, probed on the render thread inside the first
+    // drawn frames. Only a live OpenGL context is positive proof; there is deliberately
+    // no "Vulkan confirmed" state — module presence (vulkan-1.dll) proves nothing.
+    // Unknown and NoGlContext both mean: GL-only features stay off (fail-open).
+    enum class DetectedBackend : std::uint8_t { Unknown = 0, OpenGL, NoGlContext };
+
     struct Config {
         bool enabled = true;
 
@@ -41,7 +57,9 @@ namespace reborn {
         bool skipIdleParticles = true;   // skip draw() for particle systems with no live particles
         bool cullOffscreenParticles = true;
         CullMode particleCull = CullMode::Conservative;
-        CullMode sceneCull = CullMode::Conservative;
+        // Matches mod.json's default ("Off", Balanced profile). The struct default is only
+        // visible before the first refreshConfig(), but the three sources must agree.
+        CullMode sceneCull = CullMode::Off;
         // Per-quad filtering inside CCSpriteBatchNode::draw, the path GD uses for level
         // objects. The batch keeps its single GL draw, blend state and atlas order, but
         // quads that cannot produce a pixel (zero area or fully off-screen) are left out of
@@ -57,6 +75,15 @@ namespace reborn {
         // the result submitted through glDrawElementsIndirect. Only batches larger than 1024
         // quads use it; anything GL < 4.3 or any failure falls back to the CPU filter.
         bool gpuBatchCull = false;
+        // Compact-upload batch draw (Windows, opt-in, off by default like the GPU filter):
+        // instead of uploading the whole atlas vertex buffer, only the kept quads are
+        // copied into a mod-owned staging buffer and uploaded. Gated further on atlas
+        // dirty + kept<=50% + >=32 culled quads (see rendering.cpp); any doubt falls back
+        // to the existing filtered draw. Off until measured on a dense level.
+        bool compactBatchUpload = false;
+        // Requested render backend (see ForceBackend). Never profile-owned: a profile must
+        // not silently override a hardware/game choice, and it only applies at restart.
+        ForceBackend forceBackend = ForceBackend::Auto;
         // Full suppression of off-screen particle simulation: update() is skipped for
         // systems whose live particles are fully outside the expanded view. Opt-in.
         bool particleSuppression = false;
@@ -65,8 +92,8 @@ namespace reborn {
         bool shaderTrace = false;
         // GPU frame-time via GL_TIME_ELAPSED. Measurement only; never touches GL state.
         bool gpuFrameTime = true;
-        double particleCullMargin = 96.0;   // world units kept around the viewport
-        double sceneCullMargin = 128.0;
+        double particleCullMargin = 128.0;   // world units kept around the viewport (matches marginFor Conservative)
+        double sceneCullMargin = 160.0;      // matches marginFor Conservative
         bool capParticles = true;
         bool adaptiveCap = false;        // lowers the cap while drawn frames stay slow
         unsigned int particleCap = 128;
@@ -96,7 +123,10 @@ namespace reborn {
         // running at the game's normal rate (or 20 fps while the window is unfocused).
         bool renderGate = false;
         double renderGateFps = 60.0;
-        bool backgroundThrottle = true;
+        // Default false everywhere (mod.json, struct, reset, profiles): drawing at
+        // Background FPS while unfocused causes a visible hitch on refocus that reads
+        // exactly like the lag spikes users report. Opt in explicitly if wanted.
+        bool backgroundThrottle = false;
         double backgroundFps = 20.0;
 
         // Monitor.
@@ -144,6 +174,35 @@ namespace reborn {
         std::atomic<std::uint64_t> batchFullyCulled{0};
         std::atomic<std::uint64_t> batchScans{0};
         std::atomic<std::uint64_t> batchQuadsCulled{0};
+        // Why-rejected funnel for the batch filter. Before v2.5.0 every eligibility gate
+        // fell through to the original draw with no trace, so "optimization does nothing"
+        // was undiagnosable: batchScans==0 could mean the filter is off, or one gate
+        // rejects every batch. These counters name the gate. batchScansNoCull counts
+        // scans that ran but removed nothing (kept>=total, incl. projection rejects).
+        std::atomic<std::uint64_t> batchIneligibleTooLarge{0};
+        std::atomic<std::uint64_t> batchIneligibleCapacity{0};
+        std::atomic<std::uint64_t> batchIneligibleNoAtlasData{0};
+        std::atomic<std::uint64_t> batchIneligibleVbo{0};
+        std::atomic<std::uint64_t> batchIneligibleManualSort{0};
+        std::atomic<std::uint64_t> batchIneligibleGrid{0};
+        std::atomic<std::uint64_t> batchIneligibleProgram{0};
+        std::atomic<std::uint64_t> batchIneligibleBudget{0};
+        std::atomic<std::uint64_t> batchIneligibleBackend{0};
+        std::atomic<std::uint64_t> batchRegrownRejected{0};
+        std::atomic<std::uint64_t> batchProjectionRejected{0};
+        std::atomic<std::uint64_t> batchScansNoCull{0};
+        // Compact-upload path (compact-batch-upload): submitted draws, kept quads,
+        // estimated bus bytes saved vs the full-atlas upload, and gate fallbacks.
+        std::atomic<std::uint64_t> batchCompactDraws{0};
+        std::atomic<std::uint64_t> batchCompactQuads{0};
+        std::atomic<std::uint64_t> batchCompactBytesSaved{0};
+        std::atomic<std::uint64_t> batchCompactFallbacks{0};
+        // Batch draws the backend gate turned away from GL submission (see
+        // glFeaturesAllowed). Nonzero while the game backend is not confirmed OpenGL.
+        std::atomic<std::uint64_t> backendBlocked{0};
+        // Frames whose viewport snapshot was unusable (director null or non-finite
+        // visible size): every visibility test answers "draw" on those frames.
+        std::atomic<std::uint64_t> viewInvalidFrames{0};
         // Particle suppression (particle-suppression) reports through these, as does the
         // diagnostic shader-trace bind accounting.
         std::atomic<std::uint64_t> particleSimsSuppressed{0};
@@ -174,6 +233,10 @@ namespace reborn {
         std::atomic<std::uint32_t> sceneExaminedPerSec{0};
         std::atomic<std::uint32_t> particleExaminedPerSec{0};
         std::atomic<std::uint32_t> editorCulledPerSec{0};
+        std::atomic<std::uint32_t> editorExaminedPerSec{0};
+        std::atomic<std::uint32_t> batchCullsPerSec{0};
+        std::atomic<std::uint32_t> batchScansPerSec{0};
+        std::atomic<std::uint32_t> batchQuadsCulledPerSec{0};
         std::atomic<std::uint32_t> capStep{0};   // 0 = configured cap, >0 = adaptive cap in effect
     };
 
@@ -183,6 +246,9 @@ namespace reborn {
     Config const& config();
     Counters& counters();
 
+    // Display name of a profile (for logs). "Custom" for Profile::Custom.
+    char const* profileNameForLog(Profile profile);
+
     void refreshConfig();
     void refreshConfigIfDue(std::chrono::steady_clock::time_point now);
 
@@ -191,6 +257,18 @@ namespace reborn {
 
     // Windows only; no-op elsewhere. Cheap when nothing changed.
     void applySystemTuning();
+
+    // Undoes every Windows system-tuning change this process applied (timer resolution,
+    // power-throttling opt-out, priority). Geode 5.11.2 exposes no mod-unload lifecycle
+    // hook this mod can use, so on Geode-level disable/unload the tuning otherwise leaks
+    // until process exit; this exists so a future hook (or an explicit call) can undo it.
+    void shutdownSystemTuning();
+
+    // Registers the setting-change listener (once, from $on_mod(Loaded), before the first
+    // refresh): editing a profile-owned setting flips the profile to Custom and refreshes
+    // the snapshot immediately, so edits (a) take effect at once and (b) survive restart
+    // instead of being overwritten by the next profile apply. Idempotent.
+    void installSettingListener();
 
     // Windows only: true unless the game window is positively known to be in the background.
     // Polls at most every 250 ms; needs two unfocused polls in a row.
@@ -207,4 +285,22 @@ namespace reborn {
 
     // True while drawing is being limited because the window is not focused.
     bool backgroundThrottled(std::chrono::steady_clock::time_point now);
+
+    // --- Render backend detection (see ForceBackend / DetectedBackend) ---
+    // Probe state lives outside Config: refreshConfig() replaces the whole struct, which
+    // would wipe a latch stored inside it.
+    DetectedBackend detectedBackend();
+    // True only when a live OpenGL context has been positively confirmed on Windows
+    // (or unconditionally on non-Windows builds, where the setting does not exist and
+    // the historical GL assumption stands). Every raw-GL submission in this mod (batch
+    // filter draw, GPU compute cull, GPU timer, glFinish, shader-source reads) must be
+    // gated on this and fail open to the original draw when it is false. CPU-side
+    // fast-outs (sprite/particle skips branching before draw) are backend-agnostic and
+    // are NOT gated.
+    bool glFeaturesAllowed();
+    // Called once per drawn frame from renderFrameBegin(). Cheap no-op once latched.
+    // Main/render thread only; must run with the game's GL context current.
+    void probeBackendIfNeeded();
+    char const* forceBackendName(ForceBackend backend);
+    char const* detectedBackendName(DetectedBackend backend);
 }

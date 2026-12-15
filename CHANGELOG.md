@@ -1,5 +1,105 @@
 # Changelog
 
+## v2.5.0
+
+The "optimization does nothing" release: twenty parallel code audits/research passes
+found the causes, and this build fixes them instead of adding more draw hooks. Read the
+honest headline first: at GD's default 60 FPS cap, **no draw-path mod can raise the FPS
+number** (the frame time is the cap, not the work), and Stereo-Madness-class levels
+offer almost no removable work. What this release does is make the optimization actually
+engage where it can, prove it on the overlay/log, and stop silently doing nothing.
+
+* **Settings were being reverted on every launch (critical).** The profile marker is
+  per-process memory, so the first refresh after every start looked like a fresh profile
+  change and `applyProfileValues()` rewrote 11 individual settings (renderer mode, batch
+  filter, particle cap, cull modes, background throttle...) back to profile values —
+  your edits appeared to stick, then vanished at restart. The documented "editing a
+  setting switches the profile to Custom" never existed (no listener). Fixed properly:
+  the first refresh now *adopts* the stored profile without applying it, and a real
+  `listenForAllSettingChanges` listener flips the profile to Custom on profile-owned
+  edits and refreshes immediately (guarded against re-entrancy during profile writes).
+* **Batch filter silent rejections are now visible and counted.** `batchFilterEligible`
+  returns a reason (too-large / capacity / no-data / VBO / manual-sort / grid / program /
+  budget / backend) with counters, first-occurrence log warnings, and overlay lines
+  (`batch draws (quads) scans culls ... inelig prog/bud/large/other ... proj/nocull`).
+  `batchDraws`/`batchQuads` are now counted even in Engine mode, and per-second batch
+  rates exist so mid-session A/B toggles show a delta.
+* **Batch gate fixes.** Dropped the over-strict `m_pBuffersVBO[1]` requirement (the
+  filtered draw never touches it — on a fork that keeps indices client-side this alone
+  rejected every batch). Hardened `readVertexSource` (uses the length `glGetShaderSource`
+  actually returns; skips a bad first shader instead of failing). Non-screen-space
+  projection now returns a counted sentinel instead of masquerading as "scanned, culled
+  nothing". Zero-area test now requires *both* triangles degenerate. `drawWholeBatch`
+  calls the original `CCSpriteBatchNode::draw()` instead of a hand-rolled replica.
+  `getQuads()` calls (which set the atlas dirty flag upstream on every call) replaced
+  with direct `m_pQuads` reads. VAO 0 is parked/restored around the client-index draw.
+* **Compact Batch Upload (new, experimental, off by default).** The filtered draw still
+  uploaded the *entire* atlas vertex buffer (96 B × total quads) whenever dirty. The
+  compact path copies only kept quads into a mod-owned staging buffer, uploads
+  96 B × kept to a ring of mod VBOs, and draws with a once-generated sequential index
+  buffer — gated on dirty-after-pass + kept ≤ 50% + ≥32 culled, never clearing the atlas
+  dirty flag. Expect it to engage ~never on small levels; dense levels are the target.
+  `compact` counter + bytes-saved on the Detailed overlay.
+* **Force Render Backend setting (honest).** GD 2.2081 on Windows is OpenGL-only
+  (GLFW + GLEW verified against the 2.2081 bindings/loader): there is no Vulkan or
+  Direct3D 11 backend in the game to select. The new `force-backend` setting
+  (Auto/OpenGL/Vulkan/Direct3D 11) records the request, the mod detects the real backend
+  conservatively (live GL context + `GL_VERSION`; module presence is never proof), gates
+  every raw-GL submission (batch filter, GPU cull, GPU timer, `glFinish`, shader-source
+  reads) behind confirmed OpenGL with fail-open to the original draw, and reports
+  requested-vs-detected in the log and overlay. Vulkan/Direct3D 11 are reported as
+  unsupported-in-GD and treated as Auto — never claimed active. (External `opengl32.dll`
+  proxies such as ANGLE remain detectable as working GL and keep features on.)
+* **GPU timer fixed.** A single query was re-begun while its previous result was still
+  pending, discarding almost every sample on pipelined drivers (overlay `gpu` stuck at
+  `--`). Rewritten as a 4-query ring with Idle/Active/Pending states, success-only latch
+  with throttled retry, current-context check, harvest-on-disable, and no spurious
+  `glEndQuery`. Docs now state the number brackets draw submission (excludes swap wait).
+* **GPU batch cull fixes.** `wglGetProcAddress` failure marker `-1` passed the old check
+  (`bits > 0xFFFF`) and would have been called through a broken driver. Readiness is
+  retryable on transients (no context / GLEW uninitialized) and latches only on
+  deterministic failure under a live context; a recreated context resets the path.
+  Emission is now **fixed-slot** instead of `atomicAdd` append, so atlas blend order is
+  preserved (the append order silently reordered translucent blending). Command/index
+  buffers are orphaned per dispatch instead of in-place `BufferSubData` racing the
+  previous frame's indirect read.
+* **Particle fixes.** Suppression now goes through the per-frame snapshot (enabled +
+  Optimized + editor/play policy + correct margin) instead of reading config directly
+  and freezing sim even in Engine mode. `particleOffScreen` fails open for batched
+  systems (batch-node space ≠ emitter space — wrong-space AABB could false-cull/freeze).
+  Removed the emitter-on-screen shortcut that made the draw cull unreachable for most
+  systems (an on-screen emitter can spray everything off-screen). Rotated-particle pad
+  corrected to `size·0.7072`; `startPos` finiteness checked. Invisible-particle skips
+  are now included in the overlay particles/s rate.
+* **Sprite fixes.** Own-opacity fast-out is now blend-guarded (`GL_SRC_ALPHA` source
+  required, like the displayed-opacity case): premultiplied/additive opacity-0 sprites
+  can paint and are no longer skipped. Content-size fast-out is exactly-zero only.
+  Scene-cull radius uses σmax² of the basis (the old column-max understated sheared
+  bases up to 2×), skewed sprites fail open, the basis memo gained the position key
+  the slot cache had, and nodes not rooted in the running scene fail open.
+* **Frame gate fixes.** Logic-only frames no longer replay a frozen `getDeltaTime()`
+  (a hitch dt was amplified across every gated frame) — they step the scheduler with
+  the frame's own wall-clock slice, and a >1 s resume always draws. Config refresh now
+  runs before the flags snapshot (deferred post-draw under No Additional Input Delay),
+  ending the mixed-generation frame every poll. Resume re-baselines every counter.
+  Adaptive cap requires ≥30 samples, like the bottleneck hint.
+* **System tuning fixes.** Power-throttling failures were latched as success and never
+  retried — now bool-gated with an unsupported latch and a one-time log. `timeEndPeriod`
+  result checked. Priority is initialized from the OS once (a game launched elevated
+  no longer reads "Normal" while staying High). `shutdownSystemTuning()` added for a
+  future unload hook (Geode 5.11.2 exposes none usable here; document: restart after
+  disabling the mod via Geode).
+* **Overlay/HUD.** Denominators everywhere they were missing (batch draws/quads, editor
+  examined/s), `-- (off)` for default-off features instead of misleading zeroes, backend
+  line always in Detailed and in Compact only when noteworthy, HUD revalidated against
+  the live overlay tree, pause button clamped origin-aware. Background-throttle default
+  is now false in all sources (mod.json/struct/reset/profiles agree; the refocus hitch
+  rationale is documented at the setting).
+* **Verification:** CI build on Windows (Geode 5.11.2), Actions artifact
+  `MinimumReborn-Windows`. Not yet launched in-game — the first run should enable the
+  Detailed overlay and read the `inelig` line + first-occurrence warnings to confirm
+  which gates your levels hit, and watch `compact`/`gpu` counters if you opt in.
+
 ## v2.3.2
 
 Hotfix for the crash in v2.3.1's GPU Batch Filter.

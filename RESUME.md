@@ -1,9 +1,32 @@
-# Resume notes - 2026-11-12 (v2.3.2)
+# Resume notes - 2026-11-12 (v2.3.2), updated 2026-12-15 (v2.5.0)
 
 Everything below is checkable in the repo or in the CI run list; nothing here is a claim of
 in-game performance.
 
-## Where the project stands
+## v2.5.0 update (2026-12-15)
+
+* Version: **v2.5.0** on `main` (see CHANGELOG + README section 17). Twenty parallel audits
+  of the v2.3.2 tree drove it. Headline fixes: profile settings no longer revert on every
+  launch (adopt-without-apply + a real setting-change listener flipping profile to Custom);
+  every batch-filter rejection reason is counted/logged (`inelig` overlay line); VBO[1]
+  over-strict gate dropped; GPU timer rewritten as a query ring (samples were discarded);
+  GPU cull `-1` sentinel, retryable latches, fixed-slot blend order, buffer orphaning;
+  particle suppression snapshot gating + batch-node guard + emitter-shortcut removal;
+  sprite blend-guarded opacity skip; frame-gate frozen-dt fix; system-tuning success
+  latching. New: `compact-batch-upload` (experimental, off) and `force-backend`
+  (Auto/OpenGL/Vulkan/Direct3D 11).
+* **Backend fact (verified twice, bindings + loader sources): GD 2.2081 on Windows is
+  OpenGL-only.** No Vulkan/D3D11 backend, save key, launch arg, or batched-draw branch
+  exists in the game. `force-backend` therefore records the request, detects the real
+  backend (live GL context only), gates GL features behind confirmed OpenGL, and reports
+  Vulkan/D3D11 as unsupported-in-GD. Never claim "Vulkan active" for stock GD.
+* Still **not launched in-game**. First test: Detailed overlay ON, play a heavy level 30 s,
+  read `inelig prog/bud/large/other` + Geode log first-occurrence warnings to name the
+  firing gate; toggle Engine/Optimized mid-level and watch `draw ms` (the only number
+  allowed to move at the 60 cap). Optional: `compact-batch-upload` on a dense level, watch
+  `compact (saved N B)`; `gpu-batch-cull` on a >1024-quad batch level, watch `gpu batches`.
+
+## Where the project stands (v2.3.2 history)
 
 * Version: **v2.3.2** on `main`, released on GitHub on 2026-11-12
   (<https://github.com/ziyyhhk/MinimumReborn/releases/tag/v2.3.2>). v2.3.1 shipped a crash in

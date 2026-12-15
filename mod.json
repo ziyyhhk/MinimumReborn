@@ -5,9 +5,9 @@
 	},
 	"id": "ziyyhhk.minimum-reborn",
 	"name": "Minimum Reborn",
-	"version": "v2.3.2",
+	"version": "v2.5.0",
 	"developer": "ziyyhhk",
-	"description": "A rendering-focused rebuild of Minimum. All settings live on the native Geode settings page; the pause menu button opens it. Zero-pixel and off-screen draw fast-outs, per-quad filtering inside batched level objects - including fragment-only shader effects whose vertex stage is verified byte-identical to the stock pass-through - an optional GL 4.3 compute-shader per-quad filter with indirect draw submission (Windows, experimental, off by default), live-particle culling (and optional off-screen simulation suppression), an editor-only culling policy, a GPU frame-time overlay line (GL_TIME_ELAPSED), and a No Additional Input Delay ordering mode that moves all mod bookkeeping behind the game's update. Physics, input handling and the game's FPS cap are never changed. Windows build for Geometry Dash 2.2081.",
+	"description": "A rendering-focused rebuild of Minimum. All settings live on the native Geode settings page; the pause menu button opens it. Zero-pixel and off-screen draw fast-outs, per-quad filtering inside batched level objects - including fragment-only shader effects whose vertex stage is verified byte-identical to the stock pass-through - an optional GL 4.3 compute-shader per-quad filter with indirect draw submission (Windows, experimental, off by default), an optional compact-upload draw that uploads only kept quads instead of the whole atlas (Windows, experimental, off by default), live-particle culling (and optional off-screen simulation suppression), an editor-only culling policy, a GPU frame-time overlay line (GL_TIME_ELAPSED), a render-backend request with honest runtime detection (GD 2.2081 on Windows is OpenGL-only; Vulkan/Direct3D 11 do not exist in the game and are reported as such, never faked), and a No Additional Input Delay ordering mode that moves all mod bookkeeping behind the game's update. Physics, input handling and the game's FPS cap are never changed. Windows build for Geometry Dash 2.2081.",
 	"tags": [
 		"performance",
 		"utility"
@@ -59,6 +59,21 @@
 			"one-of": [
 				"Engine",
 				"Optimized"
+			]
+		},
+		"force-backend": {
+			"name": "Force Render Backend (game)",
+			"description": "Requests the backend GD itself uses. Geometry Dash 2.2081 on Windows ships exactly one backend - OpenGL (GLFW + GLEW) - so there is no Vulkan or Direct3D 11 backend in the game for any mod to select, and a running game cannot switch backends. Auto (default) leaves the game alone. OpenGL records the request for the next launch (the game already is OpenGL). Vulkan and Direct3D 11 change nothing and are treated as Auto; the mod logs and shows this honestly instead of claiming a backend it cannot activate. The only way Vulkan/D3D11 can appear under GD at all is an external opengl32.dll proxy (e.g. ANGLE) placed next to GeometryDash.exe before launch - outside this mod; if one is present, detection still finds a working GL context and the GL features keep working through it. This is different from Renderer Mode above (Engine/Optimized selects this mod's draw path inside the game's own backend). Restart the game after changing this. The Detailed overlay shows requested vs detected backend and whether the OpenGL-only features are available.",
+			"type": "string",
+			"default": "Auto",
+			"one-of": [
+				"Auto",
+				"OpenGL",
+				"Vulkan",
+				"Direct3D 11"
+			],
+			"platforms": [
+				"win"
 			]
 		},
 		"sprite-fast-path": {
@@ -116,7 +131,17 @@
 		},
 		"gpu-batch-cull": {
 			"name": "GPU Batch Filter (experimental)",
-			"description": "Batch Object Filtering, but with the scan moved onto the GPU. While on, batches larger than 1024 quads are tested by a GL 4.3 compute shader that reads the atlas vertex buffer directly and emits the surviving quads' indices; the draw is submitted with glDrawElementsIndirect, so no GPU result is ever read back by the CPU. Smaller batches use the normal CPU filter, and anything that fails - a pre-4.3 context, a missing entry point, a shader build error, a non-screen-space projection - falls back to the CPU filter with nothing drawn twice. Requires Batch Object Filtering. Windows only, off by default: it is not verified in-game yet, and for small levels one dispatch costs more than the scan it replaces.",
+			"description": "Batch Object Filtering, but with the scan moved onto the GPU. While on, batches larger than 1024 quads are tested by a GL 4.3 compute shader that reads the atlas vertex buffer directly and writes each quad's indices into a fixed atlas-order slot (culled quads become degenerate zero-area triangles), so blend order is preserved exactly like the CPU filter; the draw is submitted with glDrawElementsIndirect, so no GPU result is ever read back by the CPU. Smaller batches use the normal CPU filter, and anything that fails - a pre-4.3 context, a missing entry point, a shader build error, a non-screen-space projection - falls back to the CPU filter with nothing drawn twice. Requires Batch Object Filtering. Windows only, off by default: it is not verified in-game yet, and for small levels one dispatch costs more than the scan it replaces.",
+			"type": "bool",
+			"platforms": [
+				"win"
+			],
+			"default": false,
+			"enable-if": "batch-culling"
+		},
+		"compact-batch-upload": {
+			"name": "Compact Batch Upload (experimental)",
+			"description": "Batch Object Filtering, but the vertex upload shrinks too. The normal filtered draw still uploads the ENTIRE atlas vertex buffer whenever the atlas is dirty, even if most quads were filtered out. While on, only the kept quads are copied into a mod-owned staging buffer and uploaded (96 bytes per kept quad instead of per total quad), drawn with a pre-generated sequential index buffer in atlas order. It engages only when the atlas is dirty this frame, at least half the quads were culled, and at least 32 quads were culled; every other case uses the normal filtered draw unchanged, and the atlas dirty flag is never cleared by this path. Requires Batch Object Filtering. Windows only, off by default: not verified in-game yet, and small levels (like Stereo Madness, ~10 quads per batch) will essentially never engage it - watch 'compact' on the Detailed overlay. Bytes saved is not FPS saved; at the 60 FPS cap no draw mod can raise FPS.",
 			"type": "bool",
 			"platforms": [
 				"win"
@@ -126,7 +151,7 @@
 		},
 		"gpu-frame-time": {
 			"name": "GPU Frame Time (GL_TIME_ELAPSED)",
-			"description": "Measures the GPU time of the submitted frame with a GL timer query and shows it on the Detailed overlay ('gpu'). Measurement only: it never changes GL state, and the result is read back one frame late with a non-blocking availability check (the frame path never waits on the GPU). Windows only.",
+			"description": "Measures GPU time inside the scene-draw submission window with a GL timer query and shows it on the Detailed overlay ('gpu'). The window brackets the draw call itself, so it excludes swap/vsync present wait and includes GPU idle while the CPU is still submitting. Measurement only: it never changes GL state, results rotate through a small query ring and are read back with a non-blocking availability check (the frame path never waits on the GPU, and a pending result is never discarded by re-beginning). Windows only.",
 			"type": "bool",
 			"platforms": [
 				"win"
@@ -255,9 +280,9 @@
 		},
 		"background-throttle": {
 			"name": "Throttle Drawing In Background",
-			"description": "While the game window is not focused, draw at Background FPS. Logic and audio keep running normally. Turn off if you record the game with window capture while it is unfocused.",
+			"description": "While the game window is not focused, draw at Background FPS. Logic and audio keep running normally. Turn off if you record the game with window capture while it is unfocused. Off by default in every profile: the frame after refocusing is a visible hitch that reads exactly like a lag spike.",
 			"type": "bool",
-			"default": true,
+			"default": false,
 			"platforms": [
 				"win"
 			]

@@ -736,3 +736,47 @@ the v2.3.1 failure mode (missing entry point / old driver => latch off) is now e
 construction, but nobody has watched the GPU path run a frame yet. v2.3.2 is the first build
 in which the GPU Batch Filter can be tested safely; the failure mode it shipped in v2.3.1 was
 a hard crash, not a wrong answer.
+
+## v2.5.0 audit pass (2026-12-15) - summary
+
+Method: 20 parallel read-only subagents over the v2.3.2 tree (per-file code audits,
+cocos2d-x 2.2.1 upstream verification, Geode 5.11.2 header checks, GD 2.2081 bindings +
+loader research for the renderer question, Geode mod-index/GitHub research for prior art).
+Every finding below cites file:line in CHANGELOG.md/README section 17; this section is the
+record, not a second copy of the changelog.
+
+Confirmed root causes of "optimization does nothing":
+
+1. **Profile clobber (P0, proven by trace).** `g_lastAppliedProfile` is per-process; first
+   refresh each launch re-applied the profile over 11 user settings. No Custom-switch
+   listener existed despite three docs claiming it. Fix: adopt-without-apply + real
+   `listenForAllSettingChanges` listener (verified in SettingV3.hpp at SDK 5.11.2).
+2. **Batch filter could reject everything invisibly (P0/P1).** Ten gates, one bool, zero
+   counters. Prime suspect: program verification (pointer identity vs stock cache +
+   byte-identical vertex source via driver-retained shader source). Also: over-strict
+   VBO[1] requirement (filtered draw never uses it), 16383-quad cap excluding the dense
+   batches that matter, order-dependent budget starvation. Fix: reason enum + counters +
+   first-occurrence logs + gate corrections; `drawWholeBatch` now calls the original.
+3. **Even when working, savings ≈ 0 on the measured level (arithmetic, not a bug).**
+   60 FPS cap pins the headline number; draw CPU ≈15% of frame; scene/particle culls fired
+   0×; sprite fast-out ≈2.5 draws/frame; batch filter saved 0 upload bytes and ~0 draws.
+   v2.5.0 adds the compact-upload path (kept-only upload) as the first byte-level win and
+   documents the cap math instead of implying FPS gains.
+4. **Renderer forcing does not exist in GD 2.2081 Windows (verified).** OpenGL-only
+   (GLFW 3.1 + GLEW; zero Vulkan/D3D hits in bindings; loader never touches context
+   creation; mod index has no renderer mods; the one gd-vulkan proxy is stubs). Shipped
+   as honest request+detect+gate (`force-backend`), never a fake switch.
+
+Also confirmed and fixed: GPU timer pending-result discard (single query re-begun),
+GPU cull `-1` wgl sentinel passing the old check, permanent failure latches on transients
+(GPU cull + timer), GPU cull blend-order destruction via atomic append (→ fixed slots),
+particle suppression bypassing Engine mode/editor policy, particle cull wrong-space for
+batched systems and unreachable behind the emitter shortcut, sprite opacity skip missing
+the blend guard its own comment required, frame-gate frozen-dt replay and
+mixed-generation refresh frames, system-tuning failure latched as success.
+
+Verification for v2.5.0: CI build required green (see run list); **not launched in-game**.
+Next evidence needed from a real run: Detailed overlay `inelig` funnel + first-occurrence
+warnings on a heavy level (names the firing gate), `draw ms` Engine-vs-Optimized delta on
+the same segment uncapped, `compact` engagement/bytes-saved on a dense level, `gpu`
+readings after the ring fix (previously discarded samples).

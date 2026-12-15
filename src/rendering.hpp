@@ -40,4 +40,9 @@ namespace reborn {
     // against the atlas vertex VBO. Shared by the CPU and GPU batch-filter paths.
     void setupAtlasVertexAttribs(cocos2d::CCTextureAtlas* atlas);
 
+    // Same attribute setup against an explicit vertex buffer (used by the compact-upload
+    // path, which draws from a mod-owned VBO). Ends with GL_ARRAY_BUFFER unbound, exactly
+    // like setupAtlasVertexAttribs.
+    void setupVertexAttribsForBuffer(GLuint vbo);
+
 }

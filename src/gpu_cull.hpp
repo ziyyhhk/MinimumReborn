@@ -8,13 +8,12 @@
 //
 //   * the atlas vertex VBO is bound as a read-only shader storage buffer - the same
 //     vertices the original draw would upload, never a copy;
-//   * each invocation projects one quad, drops it when it has zero area or when its four
-//     projected corners lie fully outside the clip volume plus the same margin the CPU
-//     filter uses, and otherwise appends its six indices to an output buffer while
-//     atomically adding 6 to the index count inside an indirect-command buffer;
-//   * the batch is then submitted with glDrawElementsIndirect, so the CPU never reads
-//     the result back - if every quad is culled the command carries count 0 and the draw
-//     is a no-op.
+//   * each invocation projects one quad and writes its six indices into a FIXED slot
+//     (quad i -> indices[i*6..]), so kept quads stay in atlas order and blend exactly
+//     like the CPU path; a culled quad writes degenerate indices (zero area, no
+//     fragments) into its slot;
+//   * the batch is then submitted with glDrawElementsIndirect using a CPU-written
+//     count of total*6, so the CPU never reads back and blend order is preserved.
 //
 // Correctness rules are the same fail-open contract as the CPU filter: the caller runs
 // the child updateTransform pass and all eligibility gates first; this module adds no
@@ -36,8 +35,8 @@ namespace reborn {
         // no GL state is left bound; the caller must fall back to the CPU path. The
         // first sticky failure is latched for the process lifetime.
         Unavailable,
-        // The indirect draw was submitted. kept may be zero - that is a valid,
-        // complete cull, not an error.
+        // The indirect draw was submitted (fixed-slot indices; culled quads ride along
+        // as degenerate triangles). That is a valid, complete submission, not an error.
         Submitted,
     };
 
