@@ -1,5 +1,43 @@
 # Changelog
 
+## v2.7.0
+
+Heavy-level release. Every item below was adversarially reviewed before shipping; one
+planned optimization was narrowed by review (see the setter guard) instead of shipping
+as first designed. CI-verified build; not yet launched in-game.
+
+* **Shader Render Target Cap (new, experimental, off by default).** Shader-heavy levels
+  shade a full render target every frame regardless of object count — often the dominant
+  GPU cost. `shader-rt-cap` + `shader-rt-scale` (0.5 default = quarter the pixels)
+  replace the game's shader RT with a uniformly scaled one after stock `setupShader`
+  runs (stock shader program/fields otherwise untouched, fail-open on every error path,
+  gameplay only). The Geode log prints the measured stock size at each level load —
+  the 2608×2608 figure quoted for GD 2.206 is unverified for 2.2081, so this build
+  measures instead of assuming. Trade-off: softer post-process; pixelate/split-screen
+  visuals unverified — test those level types before keeping it on.
+* **Skip No-Op Transform Sets (new, experimental, off by default).** Narrowed by
+  adversarial review: GD sprites override these setters and still dirty/update after
+  the base call, so level objects gain nothing (prototyping showed exactly that); the
+  shipped guard covers plain non-sprite nodes only, with exact signbit-aware equality,
+  direct field reads, dual-axis rotation checks, and no opacity/color guarding
+  (displayed-value divergence). `noopset N/s` on the Detailed overlay shows whether it
+  fires at all in your levels.
+* **Program-tier cache.** Shader-program verification (~14 GL calls per non-stock batch
+  per frame) is now cached per (program pointer + handle) per frame. Handle 0 is never
+  cached; worst-case stale bound is one frame, self-correcting.
+* **Batch scan exact-affine fast path.** When the composed MVP is exactly affine
+  (w ≡ 1.0 bit-for-bit, the normal GD case), the scan skips the perspective divide —
+  decision-identical to the precise path, ~4 divides + 12 multiplies saved per quad.
+  An AABB coarse-reject variant was designed, reviewed, and rejected (unsound under
+  approximate gates/NaN, slower for kept quads) — not shipped.
+* **Batched particles: investigated, deliberately not shipped.** GD 2.2081 level
+  particles never use `CCParticleBatchNode` (decompile evidence), and batched systems
+  have no per-system draw to skip. The fail-open guard stands.
+* **Verification:** CI build on Windows (Geode 5.11.2, windows-2022 pin). First heavy-
+  level test should confirm: `shader RT capped` log line with the real stock size,
+  `noopset` rate if the guard is enabled, `seg`/`tierB`/`partial` from v2.6.0, and
+  identical pixels with the RT cap off vs on (except shader softness).
+
 ## v2.6.0
 
 "Nothing outside the screen gets rendered" — for objects and particles, on dense levels

@@ -310,6 +310,7 @@ namespace reborn {
         c.enabled = mod->getSettingValue<bool>("enabled");
         c.rendererOptimized = mod->getSettingValue<std::string>("renderer-mode") != "Engine";
         c.spriteFastPath = mod->getSettingValue<bool>("sprite-fast-path");
+        c.noopSetterGuard = mod->getSettingValue<bool>("noop-setter-guard");
         c.skipIdleParticles = mod->getSettingValue<bool>("skip-idle-particles");
         c.cullOffscreenParticles = mod->getSettingValue<bool>("cull-offscreen-particles");
         c.particleCull = parseCullMode(mod->getSettingValue<std::string>("particle-cull-mode"));
@@ -321,6 +322,10 @@ namespace reborn {
         c.shaderTrace = mod->getSettingValue<bool>("shader-trace");
         c.gpuFrameTime = mod->getSettingValue<bool>("gpu-frame-time");
         c.compactBatchUpload = mod->getSettingValue<bool>("compact-batch-upload");
+        c.shaderRtCap = mod->getSettingValue<bool>("shader-rt-cap");
+        c.shaderRtScale = std::clamp(
+            static_cast<double>(mod->getSettingValue<float>("shader-rt-scale")), 0.1, 1.0
+        );
 
         // Render backend request. Logged only when the raw string changes (including the
         // first refresh), never per poll. The honesty rules live here: GD 2.2081 on
@@ -458,6 +463,7 @@ namespace reborn {
         mod->setSettingValue<bool>("enabled", true);
         mod->setSettingValue<std::string>("renderer-mode", "Optimized");
         mod->setSettingValue<bool>("sprite-fast-path", true);
+        mod->setSettingValue<bool>("noop-setter-guard", false);
         mod->setSettingValue<bool>("skip-idle-particles", true);
         mod->setSettingValue<bool>("cull-offscreen-particles", true);
         mod->setSettingValue<std::string>("particle-cull-mode", "Conservative");

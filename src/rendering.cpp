@@ -7,10 +7,12 @@
 #include <Geode/cocos/shaders/CCGLProgram.h>
 #include <Geode/cocos/shaders/CCShaderCache.h>
 #include <Geode/cocos/shaders/ccGLStateCache.h>
+#include <Geode/cocos/misc_nodes/CCRenderTexture.h>
 #include <Geode/cocos/textures/CCTextureAtlas.h>
 #include <Geode/modify/CCGLProgram.hpp>
 #include <Geode/modify/CCParticleSystem.hpp>
 #include <Geode/modify/CCParticleSystemQuad.hpp>
+#include <Geode/modify/CCNode.hpp>
 #include <Geode/modify/CCSprite.hpp>
 #include <Geode/modify/CCSpriteBatchNode.hpp>
 #include <Geode/modify/CCTextureAtlas.hpp>
@@ -344,6 +346,9 @@ namespace {
         // Optimized + setting + the active scene's cull policy). The update hook runs
         // in scheduler phase and reads this snapshot from the previous frame.
         bool particleSuppress = false;
+        bool noopSetterGuard = false;
+        bool shaderRtCap = false;
+        float shaderRtScale = 0.5f;
         double sceneMargin = 160.0;
         double editorMargin = 160.0;
         double particleMargin = 128.0;
@@ -743,6 +748,20 @@ namespace {
     //     custom-shader filter off for a non-stock program. Batch draws untouched.
     enum class ProgramTier : std::uint8_t { None = 0, Unverified, Passthrough };
 
+    // Per-frame tier cache: the source-readback verification costs ~6 GL calls and runs
+    // per batch per frame for non-stock programs (dozens of batches sharing one program
+    // paid it dozens of times). A program's vertex source cannot change mid-frame in GD
+    // (shader programs are built at level/load time), so verdicts are cached by GL
+    // program handle for the current frame only and recomputed next frame.
+    struct TierCacheEntry {
+        CCGLProgram* programPtr = nullptr;
+        GLuint program = 0;
+        unsigned int frame = 0;
+        ProgramTier tier = ProgramTier::None;
+    };
+    TierCacheEntry g_tierCache[16];
+    unsigned int g_tierCacheNext = 0;
+
     ProgramTier batchProgramTier(CCSpriteBatchNode* batch) {
         // Shader-source introspection is raw GL: never issue it without a confirmed
         // OpenGL context (the batch eligibility gate already counts this case; this is
@@ -750,19 +769,39 @@ namespace {
         if (!reborn::glFeaturesAllowed()) return ProgramTier::None;
         CCGLProgram* program = batch->getShaderProgram();
         if (!program) return ProgramTier::None;
+
+        GLuint const glProgram = program->getProgram();
+        // Keyed by (pointer, handle): a GL name can be reused after a delete, and a
+        // pointer after a free - requiring both makes a stale hit need both collisions
+        // in the same frame. Handle 0 (unlinked) is never cached: unrelated unlinked
+        // programs would collide on it. Worst case for any residual stale hit is one
+        // frame of wrong-tier filtering, self-correcting next frame (cache is per-frame).
+        for (auto const& entry : g_tierCache) {
+            if (entry.programPtr == program && entry.program == glProgram
+                && entry.frame == g_frameId) return entry.tier;
+        }
+        auto finish = [glProgram, program](ProgramTier tier) {
+            if (glProgram != 0) {
+                TierCacheEntry& slot = g_tierCache[g_tierCacheNext];
+                g_tierCacheNext = (g_tierCacheNext + 1) % 16;
+                slot.programPtr = program;
+                slot.program = glProgram;
+                slot.frame = g_frameId;
+                slot.tier = tier;
+            }
+            return tier;
+        };
+
         CCShaderCache* cache = CCShaderCache::sharedShaderCache();
         CCGLProgram* stock = cache ? cache->programForKey(kCCShader_PositionTextureColor)
                                    : nullptr;
-        if (stock && program == stock) return ProgramTier::Passthrough;
+        if (stock && program == stock) return finish(ProgramTier::Passthrough);
         // Non-stock program: the user setting gates even the restricted tier (turning
         // Custom Shader Filter off means "don't touch custom-program batches at all").
-        if (!g_flags.customShaderFilter) {
-            // Stock pointer itself would have returned Passthrough above regardless of
-            // the setting (stock batches are the normal path); a non-stock program with
-            // the setting off draws untouched, as before.
-            return ProgramTier::None;
-        }
-        if (!stock) return ProgramTier::Unverified;
+        // (The stock pointer itself returned Passthrough above regardless of the
+        // setting; stock batches are the normal path.)
+        if (!g_flags.customShaderFilter) return finish(ProgramTier::None);
+        if (!stock) return finish(ProgramTier::Unverified);
 
 #ifdef GEODE_IS_WINDOWS
         char custom[kMaxShaderSourceBytes] = {};
@@ -774,11 +813,11 @@ namespace {
                                 kMaxShaderSourceBytes, &lenStock)
             && lenCustom == lenStock && lenCustom > 0
             && std::memcmp(custom, stockSource, static_cast<size_t>(lenCustom)) == 0) {
-            return ProgramTier::Passthrough;
+            return finish(ProgramTier::Passthrough);
         }
-        return ProgramTier::Unverified;
+        return finish(ProgramTier::Unverified);
 #else
-        return ProgramTier::Unverified;
+        return finish(ProgramTier::Unverified);
 #endif
     }
 
@@ -874,6 +913,15 @@ namespace {
         ccV3F_C4B_T2F_Quad const* quads = atlas->m_pQuads;
         if (!quads) return kFilterAborted;
 
+        // Exact-affine fast path (v2.7.0): node-transform MVPs in GD are affine with
+        // w-row exactly (0,0,0,1), making clip w identically 1.0. When the composed
+        // matrix matches EXACTLY (bit-for-bit), skipping the divide is bit-identical
+        // to the precise path - no decision can change - and saves 4 divides + 12
+        // multiplies per quad across the whole scan. Any non-exact matrix (camera
+        // effects, custom projections) takes the precise path unchanged.
+        bool const affineExact = mvp.mat[3] == 0.f && mvp.mat[7] == 0.f
+            && mvp.mat[11] == 0.f && mvp.mat[15] == 1.f;
+
         unsigned int kept = 0;
         for (unsigned int local = 0; local < segTotal; ++local) {
             unsigned int const i = startQuad + local;
@@ -909,13 +957,23 @@ namespace {
                 double const z = zs[v];
                 double const cx = mvp.mat[0] * x + mvp.mat[4] * y + mvp.mat[8] * z + mvp.mat[12];
                 double const cy = mvp.mat[1] * x + mvp.mat[5] * y + mvp.mat[9] * z + mvp.mat[13];
-                double const cw = mvp.mat[3] * x + mvp.mat[7] * y + mvp.mat[11] * z + mvp.mat[15];
-                if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cw) || cw <= 1e-6) {
-                    usable = false;
-                    break;
+                if (affineExact) {
+                    if (!std::isfinite(cx) || !std::isfinite(cy)) {
+                        usable = false;
+                        break;
+                    }
+                    ndcX[v] = cx;  // cw is exactly 1.0 by the gate above
+                    ndcY[v] = cy;
                 }
-                ndcX[v] = cx / cw;
-                ndcY[v] = cy / cw;
+                else {
+                    double const cw = mvp.mat[3] * x + mvp.mat[7] * y + mvp.mat[11] * z + mvp.mat[15];
+                    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cw) || cw <= 1e-6) {
+                        usable = false;
+                        break;
+                    }
+                    ndcX[v] = cx / cw;
+                    ndcY[v] = cy / cw;
+                }
                 if (!std::isfinite(ndcX[v]) || !std::isfinite(ndcY[v])) {
                     usable = false;
                     break;
@@ -1384,6 +1442,7 @@ namespace {
         std::uint64_t batchCompactFallbacks = 0;
         std::uint64_t backendBlocked = 0;
         std::uint64_t viewInvalidFrames = 0;
+        std::uint64_t noopSetters = 0;
         std::uint64_t particleSimsSuppressed = 0;
         std::uint64_t shaderTraceBinds = 0;
         std::uint64_t shaderTraceRedundant = 0;
@@ -1444,6 +1503,7 @@ namespace reborn {
                               || (c.editorCulling && c.editorCull != CullMode::Off)
                               || c.batchCulling);
             g_flags.spriteFastPath = on && c.spriteFastPath;
+            g_flags.noopSetterGuard = on && c.noopSetterGuard;
             g_flags.sceneCull = on && c.sceneCull != CullMode::Off;
             g_flags.editorCull = on && c.editorCulling && c.editorCull != CullMode::Off;
             g_flags.particleIdle = on && c.skipIdleParticles;
@@ -1452,6 +1512,9 @@ namespace reborn {
             g_flags.customShaderFilter = on && c.customShaderFilter;
             g_flags.gpuBatchCull = on && c.gpuBatchCull;
             g_flags.compactBatch = on && c.compactBatchUpload;
+            // Shader RT cap is gameplay-only (editor preview stays stock resolution).
+            g_flags.shaderRtCap = on && c.shaderRtCap && !editorNow;
+            g_flags.shaderRtScale = static_cast<float>(c.shaderRtScale);
             // Diagnostic only; deliberately NOT gated on `on` (trace hooks have always
             // run independent of the master switch, and they change no behavior).
             g_flags.shaderTrace = c.shaderTrace;
@@ -1537,6 +1600,7 @@ namespace reborn {
         add(c.batchCompactFallbacks, g_hot.batchCompactFallbacks);
         add(c.backendBlocked, g_hot.backendBlocked);
         add(c.viewInvalidFrames, g_hot.viewInvalidFrames);
+        add(c.noopSettersSkipped, g_hot.noopSetters);
         auto const flush = traceMaybeFlush(std::chrono::steady_clock::now());
         g_hot.shaderTraceBinds += flush.binds;
         g_hot.shaderTraceRedundant += flush.redundant;
@@ -1629,6 +1693,94 @@ struct SpriteDrawFastPath : Modify<SpriteDrawFastPath, CCSprite> {
             }
         }
         CCSprite::draw();
+    }
+};
+
+// No-op setter guard (v2.7.0, experimental, default OFF). Adversarially reviewed
+// before shipping; the scope is deliberately narrow because the broad version does not
+// work as advertised:
+//   * CCSprite/GameObject override the CCPoint-form setters in GD: a CCNode-level hook
+//     only sees their internal qualified CCNode:: call, after which the wrapper still
+//     runs SET_DIRTY_RECURSIVELY / updateColor - so for batched level objects there is
+//     NO cascade to save. Hooking the sprite layer instead would skip undocumented
+//     GD-side effects (followers, rects) and is rejected.
+//   * Opacity/color are NOT guarded: getOpacity() returns the real value, while stock
+//     setOpacity also resets displayed opacity (cascade divergence) - comparing the
+//     wrong value changes pixels.
+//   * What remains, honestly: plain (non-sprite) nodes entered through these setters,
+//     where an exactly-equal value can return early. Plain nodes recompute their
+//     matrix from fields at visit() every frame, so skipping a redundant set cannot
+//     lose a resync poke the way a batched sprite's cached quad could - sprites are
+//     therefore excluded entirely (dynamic_cast check).
+// Equality is exact including signbit (NaN never skips; -0.0 does not skip a +0.0
+// field), fields are read directly (getters are virtual and overridable downstream),
+// and setRotation requires BOTH rotation axes to already equal the value (stock
+// setRotation writes both; getRotation alone reads only X).
+struct NoopSetterGuard : Modify<NoopSetterGuard, CCNode> {
+    bool setterGuardActive() {
+        return g_flags.noopSetterGuard && !dynamic_cast<CCSprite*>(this);
+    }
+    static bool sameFloat(float a, float b) {
+        return a == b && std::signbit(a) == std::signbit(b);
+    }
+    void setPosition(CCPoint const& position) {
+        if (setterGuardActive()
+            && sameFloat(position.x, m_obPosition.x) && sameFloat(position.y, m_obPosition.y)) {
+            ++g_hot.noopSetters;
+            return;
+        }
+        CCNode::setPosition(position);
+    }
+    void setPosition(float x, float y) {
+        if (setterGuardActive()
+            && sameFloat(x, m_obPosition.x) && sameFloat(y, m_obPosition.y)) {
+            ++g_hot.noopSetters;
+            return;
+        }
+        CCNode::setPosition(x, y);
+    }
+    void setPositionX(float x) {
+        if (setterGuardActive() && sameFloat(x, m_obPosition.x)) {
+            ++g_hot.noopSetters;
+            return;
+        }
+        CCNode::setPositionX(x);
+    }
+    void setPositionY(float y) {
+        if (setterGuardActive() && sameFloat(y, m_obPosition.y)) {
+            ++g_hot.noopSetters;
+            return;
+        }
+        CCNode::setPositionY(y);
+    }
+    void setRotation(float rotation) {
+        if (setterGuardActive()
+            && sameFloat(rotation, m_fRotationX) && sameFloat(rotation, m_fRotationY)) {
+            ++g_hot.noopSetters;
+            return;
+        }
+        CCNode::setRotation(rotation);
+    }
+    void setScaleX(float scaleX) {
+        if (setterGuardActive() && sameFloat(scaleX, m_fScaleX)) {
+            ++g_hot.noopSetters;
+            return;
+        }
+        CCNode::setScaleX(scaleX);
+    }
+    void setScaleY(float scaleY) {
+        if (setterGuardActive() && sameFloat(scaleY, m_fScaleY)) {
+            ++g_hot.noopSetters;
+            return;
+        }
+        CCNode::setScaleY(scaleY);
+    }
+    void setVisible(bool visible) {
+        if (setterGuardActive() && visible == m_bVisible) {
+            ++g_hot.noopSetters;
+            return;
+        }
+        CCNode::setVisible(visible);
     }
 };
 
@@ -2109,5 +2261,68 @@ struct TraceShaderLayerVisit : Modify<TraceShaderLayerVisit, ShaderLayer> {
         auto const start = std::chrono::steady_clock::now();
         ShaderLayer::visit();
         traceNoteTime(g_traceShaderVisit, std::chrono::steady_clock::now() - start);
+    }
+};
+
+// ShaderLayer render-target cap (experimental, opt-in, v2.7.0). Design (verified against
+// the 2.2081 bindings + shipped height precedent in Silicate/LevelShadersFix): call the
+// original setupShader so every field is coherent, MEASURE the stock RT it created,
+// then swap in a uniformly-scaled replacement (aspect preserved by construction) and
+// fix exactly the fields stock derives from that size. m_screenSize is set equal to
+// m_targetTextureSize so ShaderLayer::update's mismatch check doesn't recreate the RT
+// every frame; m_scaleFactor = rtHeightPx / winHeight is the lever stock visit() uses
+// to render children into the RT at matching content scale. The stock shader program,
+// m_state and m_aspectRatio are untouched. Every failure path returns with the stock
+// RT intact (replacement created BEFORE the old one is released). Applies at next
+// setupShader (level load / resize); gameplay scenes only (snapshot gate).
+struct ShaderRtCap : Modify<ShaderRtCap, ShaderLayer> {
+    void setupShader(bool reset) {
+        ShaderLayer::setupShader(reset);
+        if (!g_flags.shaderRtCap) return;
+
+        auto* director = CCDirector::get();
+        if (!director || !m_renderTexture || !m_sprite) return;
+        auto* oldSprite = m_renderTexture->getSprite();
+        if (!oldSprite || !oldSprite->getTexture()) return;
+
+        CCSize const stockPx = oldSprite->getTexture()->getContentSizeInPixels();
+        float const k = g_flags.shaderRtScale;
+        if (!(k > 0.f && k < 1.f)
+            || !std::isfinite(stockPx.width) || !std::isfinite(stockPx.height)) {
+            return;
+        }
+
+        int const w = static_cast<int>(std::floor(stockPx.width * k));
+        int const h = static_cast<int>(std::floor(stockPx.height * k));
+        if (w < 64 || h < 64
+            || w >= static_cast<int>(stockPx.width) || h >= static_cast<int>(stockPx.height)) {
+            return;  // shrink-only, sane minimum
+        }
+
+        float const winH = director->getWinSize().height;
+        if (!(winH > 0.f)) return;
+
+        float const oldCsf = director->getContentScaleFactor();
+        director->setContentScaleFactor(1.f);
+        auto* rt = CCRenderTexture::create(w, h, kCCTexture2DPixelFormat_RGBA8888);
+        director->setContentScaleFactor(oldCsf);
+        if (!rt) return;  // fail-open: stock RT untouched
+
+        rt->retain();
+        m_sprite->setTexture(rt->getSprite()->getTexture());
+        m_renderTexture->release();
+        m_renderTexture = rt;
+
+        m_textureContentSize = m_sprite->getTexture()->getContentSize();
+        m_targetTextureSize = CCSize{static_cast<float>(w), static_cast<float>(h)};
+        m_screenSize = m_targetTextureSize;
+        m_targetTextureSizeExtra = CCSize{0.f, 0.f};
+        m_scaleFactor = static_cast<float>(h) / winH;
+        m_sprite->setTextureRect(CCRect{-1.f, -1.f, static_cast<float>(w) + 2.f, static_cast<float>(h) + 2.f});
+        log::info(
+            "Minimum Reborn: shader RT capped {:.0f}x{:.0f} -> {}x{} (scale {:.2f}); "
+            "shader post-process will look softer at this size",
+            stockPx.width, stockPx.height, w, h, k
+        );
     }
 };

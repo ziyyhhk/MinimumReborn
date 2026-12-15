@@ -54,6 +54,11 @@ namespace reborn {
 
         // Rendering fast paths.
         bool spriteFastPath = true;      // skip draw() for sprites that cannot produce pixels
+        // No-op setter guard (experimental, default OFF): CCNode setters return early
+        // when the new value exactly equals the current field, for NON-sprite nodes
+        // only (see the hook comment in rendering.cpp for why sprites/opacity/color are
+        // excluded). NaN never compares equal, never skips.
+        bool noopSetterGuard = false;
         bool skipIdleParticles = true;   // skip draw() for particle systems with no live particles
         bool cullOffscreenParticles = true;
         CullMode particleCull = CullMode::Conservative;
@@ -81,6 +86,14 @@ namespace reborn {
         // dirty + kept<=50% + >=32 culled quads (see rendering.cpp); any doubt falls back
         // to the existing filtered draw. Off until measured on a dense level.
         bool compactBatchUpload = false;
+        // ShaderLayer render-target cap (experimental, opt-in, off by default): after the
+        // game's own setupShader runs, replace its render texture with one scaled by
+        // shaderRtScale (uniformly, aspect preserved). Shader effects then shade fewer
+        // fragments - the dominant cost of shader-heavy levels. Post-process looks
+        // blurrier; pixelate/split-screen visuals are unverified. Never profile-owned
+        // (a visual/hardware choice, like forceBackend). Gameplay scenes only.
+        bool shaderRtCap = false;
+        double shaderRtScale = 0.5;
         // Requested render backend (see ForceBackend). Never profile-owned: a profile must
         // not silently override a hardware/game choice, and it only applies at restart.
         ForceBackend forceBackend = ForceBackend::Auto;
@@ -207,6 +220,8 @@ namespace reborn {
         // Frames whose viewport snapshot was unusable (director null or non-finite
         // visible size): every visibility test answers "draw" on those frames.
         std::atomic<std::uint64_t> viewInvalidFrames{0};
+        // No-op setter guard skips (see Config::noopSetterGuard).
+        std::atomic<std::uint64_t> noopSettersSkipped{0};
         // Particle suppression (particle-suppression) reports through these, as does the
         // diagnostic shader-trace bind accounting.
         std::atomic<std::uint64_t> particleSimsSuppressed{0};
@@ -241,6 +256,7 @@ namespace reborn {
         std::atomic<std::uint32_t> batchCullsPerSec{0};
         std::atomic<std::uint32_t> batchScansPerSec{0};
         std::atomic<std::uint32_t> batchQuadsCulledPerSec{0};
+        std::atomic<std::uint32_t> noopSettersPerSec{0};
         std::atomic<std::uint32_t> capStep{0};   // 0 = configured cap, >0 = adaptive cap in effect
     };
 

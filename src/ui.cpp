@@ -160,7 +160,7 @@ namespace {
                     text, sizeof(text),
                     "%u FPS%s | avg %.1f ms | p95 %.1f ms | 1%% low %s\n"
                     "logic %u/s | draw %.2f ms (worst %.2f ms) | gpu %s | %s | renderer %s\n"
-                    "scene %u/%u/s | sprite fast-out %u/s | particles %u/%u/s | editor %u/%u/s | capped %u/s\n"
+                    "scene %u/%u/s | sprite fast-out %u/s | particles %u/%u/s | editor %u/%u/s | capped %u/s | noopset %u/s\n"
                     "batch draws %llu (%llu q) scans %llu culls %llu | culled %u q/s fully %llu empty %llu\n"
                     "inelig prog %llu bud %llu large %llu other %llu | proj %llu nocull %llu | seg %llu tierB %llu partial %llu\n"
                     "compact %llu (saved %llu B)\n"
@@ -180,6 +180,7 @@ namespace {
                     counters.editorCulledPerSec.load(std::memory_order_relaxed),
                     counters.editorExaminedPerSec.load(std::memory_order_relaxed),
                     counters.cappedPerSec.load(std::memory_order_relaxed),
+                    counters.noopSettersPerSec.load(std::memory_order_relaxed),
                     static_cast<unsigned long long>(counters.batchDraws.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(counters.batchQuads.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(counters.batchScans.load(std::memory_order_relaxed)),

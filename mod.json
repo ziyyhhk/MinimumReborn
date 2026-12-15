@@ -5,7 +5,7 @@
 	},
 	"id": "ziyyhhk.minimum-reborn",
 	"name": "Minimum Reborn",
-	"version": "v2.6.0",
+	"version": "v2.7.0",
 	"developer": "ziyyhhk",
 	"description": "A rendering-focused rebuild of Minimum. All settings live on the native Geode settings page; the pause menu button opens it. Zero-pixel and off-screen draw fast-outs, per-quad filtering inside batched level objects - including fragment-only shader effects whose vertex stage is verified byte-identical to the stock pass-through - an optional GL 4.3 compute-shader per-quad filter with indirect draw submission (Windows, experimental, off by default), an optional compact-upload draw that uploads only kept quads instead of the whole atlas (Windows, experimental, off by default), live-particle culling (and optional off-screen simulation suppression), an editor-only culling policy, a GPU frame-time overlay line (GL_TIME_ELAPSED), a render-backend request with honest runtime detection (GD 2.2081 on Windows is OpenGL-only; Vulkan/Direct3D 11 do not exist in the game and are reported as such, never faked), and a No Additional Input Delay ordering mode that moves all mod bookkeeping behind the game's update. Physics, input handling and the game's FPS cap are never changed. Windows build for Geometry Dash 2.2081.",
 	"tags": [
@@ -82,6 +82,12 @@
 			"type": "bool",
 			"default": true
 		},
+		"noop-setter-guard": {
+			"name": "Skip No-Op Transform Sets (experimental)",
+			"description": "Experimental, off by default. Adversarial review showed the broad version of this idea does not work for level objects: GD sprites override these setters and still run their dirty/color updates after the base call, so batched objects gain nothing. What remains is narrow and safe: for plain non-sprite nodes, a position/rotation/scale/visibility setter whose new value exactly equals the current field returns immediately instead of re-marking transforms dirty. Sprites, opacity and color are deliberately not guarded (wrong-value and resync-poke hazards found in review). Watch 'noopset N/s' on the Detailed overlay - if it stays near zero in your levels, leave this off.",
+			"type": "bool",
+			"default": false
+		},
 		"skip-idle-particles": {
 			"name": "Skip Idle Particle Draws",
 			"description": "Does not issue a draw for particle systems that have no live particles. Looks exactly the same and is free to keep on.",
@@ -148,6 +154,27 @@
 			],
 			"default": false,
 			"enable-if": "batch-culling"
+		},
+		"shader-rt-cap": {
+			"name": "Shader Render Target Cap (experimental)",
+			"description": "Shrinks the render target GD shades shader effects into (the full-screen post-process pass). On shader-heavy levels that pass shades millions of pixels every frame regardless of how many objects are on screen - often the single biggest GPU cost. While on, after the game sets up its shader layer the mod measures the actual render target and replaces it with one scaled by Shader RT Scale (aspect preserved, stock shader program untouched); every failure path leaves the stock target alone. Takes effect on the next level load. Gameplay only (editor preview stays stock). Trade-off: shader post-process looks blurrier, and pixelate/split-screen visuals are unverified in-game - check those level types before keeping it on. Windows only, off by default. The Geode log prints the measured stock size and the capped size at each level load ('shader RT capped').",
+			"type": "bool",
+			"platforms": [
+				"win"
+			],
+			"default": false
+		},
+		"shader-rt-scale": {
+			"name": "Shader RT Scale",
+			"description": "Scale of the capped shader render target relative to stock (0.5 = quarter the pixels). Lower is faster and blurrier. Applies on the next level load while Shader Render Target Cap is on. Windows only.",
+			"type": "float",
+			"min": 0.1,
+			"max": 1,
+			"default": 0.5,
+			"platforms": [
+				"win"
+			],
+			"enable-if": "shader-rt-cap"
 		},
 		"gpu-frame-time": {
 			"name": "GPU Frame Time (GL_TIME_ELAPSED)",

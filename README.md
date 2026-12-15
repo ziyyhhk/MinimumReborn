@@ -4,7 +4,7 @@ A rendering-focused optimization mod for Geometry Dash 2.2081, built with C++20 
 Geode SDK. It is a successor to [Minimum](https://github.com/ziyyhhk/Minimum), with the
 render path as the main subject rather than a settings collection.
 
-**Status: v2.6.0.** The measured runtime evidence in this
+**Status: v2.7.0.** The measured runtime evidence in this
 README and in `DEVELOPMENT_REPORT.md` - the Engine vs Optimized A/B table and the skip counts -
 comes from earlier in-game runs on a Windows laptop, not from estimates. Those runs predate the
 per-quad batch filter, so they do not measure the current build. The custom panel was
@@ -846,3 +846,41 @@ Unchanged and still true: draw-only filtering never touches updates/triggers/phy
 level objects; at the 60 FPS cap none of this moves the FPS number — it removes work,
 uploads and spikes on heavy levels, which the overlay counters (`seg`, `tierB`,
 `partial`, `sims supp`) now prove per level. Not launched in-game yet; CI-verified build.
+
+## 19. v2.7.0 - heavy levels: shader fragment cost, setter reality check, scan speed
+
+Built for many-object / shader-heavy levels, with every item adversarially reviewed first:
+
+* **Shader Render Target Cap** (`shader-rt-cap`, experimental, **off** by default;
+  `shader-rt-scale` 0.1–1.0, default 0.5). GD shades its shader post-process into a
+  render target every frame — on shader levels that fragment pass can dominate the
+  whole frame regardless of object count. The cap replaces that target, after stock
+  `setupShader` has run, with a uniformly scaled one (aspect preserved, stock program
+  untouched, fail-open on every error path, gameplay scenes only). It measures and logs
+  the real stock size at each level load — do not trust the often-quoted 2608×2608
+  figure for 2.2081; the log line is the evidence. Post-process gets softer; pixelate /
+  split-screen / rotated-camera / death-effect visuals are unverified — eyeball those
+  level types before keeping it on. This is the one feature here that reduces *GPU
+  fragment* work; everything else in this mod reduces CPU submission/upload work.
+* **Skip No-Op Transform Sets** (`noop-setter-guard`, experimental, **off** by default).
+  The broad version of this idea was prototyped, reviewed, and rejected for level
+  objects: GD sprites override these setters and still run their dirty/color updates
+  after the base call, so the cascade you want to skip still happens; opacity/color
+  guarding compares the wrong (real vs displayed) values; and a redundant set can be a
+  deliberate resync poke for cached quads. The shipped guard covers plain non-sprite
+  nodes only, with exact signbit-aware equality and dual-axis rotation checks. The
+  `noopset N/s` overlay counter tells you if it fires at all — near zero means leave it
+  off. Honest scoping beats a fake headline feature.
+* **Program-tier cache + scan fast path.** Shader-program verification was ~14 GL calls
+  per non-stock batch per frame; verdicts are now cached per (program pointer + handle)
+  per frame. The batch scan skips perspective divides when the MVP is exactly affine
+  (bit-identical decisions, the normal GD case). An AABB coarse-reject scan variant was
+  designed and rejected in review (unsound corners under approximate gates/NaN, slower
+  for the kept majority) — it is not in this build.
+* **Batched particles investigated, not shipped.** GD 2.2081 level particles never use
+  `CCParticleBatchNode`, and batched systems have no per-system draw to skip; the
+  fail-open guard stands.
+
+Still not launched in-game. First heavy-level run: enable the RT cap, read the
+`shader RT capped` log line (stock size → capped size), confirm GPU frame time drops on
+a fragment-bound shader level vs cap off, and check pixelate/split-screen levels visually. Nothing here changes physics, triggers, input, or the FPS cap.

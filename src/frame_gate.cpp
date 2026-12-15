@@ -83,6 +83,7 @@ namespace {
         std::uint64_t seenBatchCulls = 0;
         std::uint64_t seenBatchScans = 0;
         std::uint64_t seenBatchQuadsCulled = 0;
+        std::uint64_t seenNoopSetters = 0;
         bool throttledShown = false;
     };
 
@@ -176,6 +177,12 @@ namespace {
         s.seenBatchCulls = batchCulls;
         s.seenBatchScans = batchScans;
         s.seenBatchQuadsCulled = batchQuadsCulled;
+
+        auto const noopSetters = counters.noopSettersSkipped.load(std::memory_order_relaxed);
+        counters.noopSettersPerSec.store(static_cast<std::uint32_t>(
+            static_cast<double>(noopSetters - s.seenNoopSetters) / span + 0.5
+        ));
+        s.seenNoopSetters = noopSetters;
 
         s.seenSpriteSkips = spriteSkips;
         s.seenParticleSkips = idleSkips + offscreenSkips + invisibleParticleSkips;
@@ -301,6 +308,7 @@ struct RebornFrameGate : Modify<RebornFrameGate, CCDirector> {
             s.seenBatchCulls = counters.batchCulls.load(std::memory_order_relaxed);
             s.seenBatchScans = counters.batchScans.load(std::memory_order_relaxed);
             s.seenBatchQuadsCulled = counters.batchQuadsCulled.load(std::memory_order_relaxed);
+            s.seenNoopSetters = counters.noopSettersSkipped.load(std::memory_order_relaxed);
             reborn::frameStats().clear();
         }
         bool const measurable = totalFrames >= kSettleFrames && focused && !resumed;
