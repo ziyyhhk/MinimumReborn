@@ -5,7 +5,7 @@
 	},
 	"id": "ziyyhhk.minimum-reborn",
 	"name": "Minimum Reborn",
-	"version": "v2.5.0",
+	"version": "v2.6.0",
 	"developer": "ziyyhhk",
 	"description": "A rendering-focused rebuild of Minimum. All settings live on the native Geode settings page; the pause menu button opens it. Zero-pixel and off-screen draw fast-outs, per-quad filtering inside batched level objects - including fragment-only shader effects whose vertex stage is verified byte-identical to the stock pass-through - an optional GL 4.3 compute-shader per-quad filter with indirect draw submission (Windows, experimental, off by default), an optional compact-upload draw that uploads only kept quads instead of the whole atlas (Windows, experimental, off by default), live-particle culling (and optional off-screen simulation suppression), an editor-only culling policy, a GPU frame-time overlay line (GL_TIME_ELAPSED), a render-backend request with honest runtime detection (GD 2.2081 on Windows is OpenGL-only; Vulkan/Direct3D 11 do not exist in the game and are reported as such, never faked), and a No Additional Input Delay ordering mode that moves all mod bookkeeping behind the game's update. Physics, input handling and the game's FPS cap are never changed. Windows build for Geometry Dash 2.2081.",
 	"tags": [
@@ -90,13 +90,13 @@
 		},
 		"cull-offscreen-particles": {
 			"name": "Skip Off-Screen Particles",
-			"description": "Does not draw particle systems whose live AABB does not touch the screen. The box is measured every frame from the actual particle positions (relative and grouped systems), expanded by particle size; the emitter-on-screen case costs one circle test. Free systems are always drawn. Particles keep updating, so emission timing and motion are unchanged when they scroll back.",
+			"description": "Does not draw particle systems whose live AABB does not touch the screen. The box is measured every frame from the actual particle positions (Relative, Grouped and Free systems), expanded by particle size, using the same translation correction the game applies this frame. Batched particle systems (drawn in batch-node space) are always drawn. Particles keep updating unless Suppress Off-Screen Particle Simulation is on, so emission timing and motion are unchanged when they scroll back.",
 			"type": "bool",
 			"default": true
 		},
 		"particle-cull-mode": {
 			"name": "Particle Culling Mode",
-			"description": "Conservative keeps 128 world units of margin around the screen, so a system is only skipped when it cannot come into view before the next frame. Aggressive keeps 8 units and skips more: use it to see how much draw work culling removes, not on a level where you care about the edges. Draw-only either way; simulation is never skipped.",
+			"description": "Conservative keeps 128 world units of margin around the screen, so a system is only skipped when it cannot come into view before the next frame. Aggressive keeps 8 units and skips more: use it to see how much draw work culling removes, not on a level where you care about the edges. This mode sets the margin for the draw cull and, when Suppress Off-Screen Particle Simulation is on, for simulation suppression too.",
 			"type": "string",
 			"default": "Conservative",
 			"one-of": [
@@ -119,7 +119,7 @@
 		},
 		"batch-culling": {
 			"name": "Batch Object Filtering",
-			"description": "Filters individual quads inside batched level objects, the path GD actually uses. The batch keeps its single GL draw, its blend state and its atlas order; quads that cannot produce a pixel (GD-hidden objects with zero area, or quads fully outside the clip volume plus a small margin) are left out of the index list. Only the stock level shader is filtered - a custom shader or an active grid always draws untouched, unless you turn on the Custom Shader Filter. The scan is capped at 65,536 quads per frame and reads the same vertices the original draw would upload. On by default; turn it off to see the unfiltered draw path. Draw-only; nothing is re-batched, reordered or rewritten.",
+			"description": "Filters individual quads inside batched level objects, the path GD actually uses: objects outside the screen are not rendered. Quads that cannot produce a pixel (GD-hidden objects collapsed to a point, or - for the stock level shader - quads fully outside the clip volume plus a small margin) are left out of the index list, in original atlas order and blend sequence. Batches over 16,383 quads are filtered in segments instead of being skipped. For a custom shader program that cannot be verified as a pure pass-through, only the collapsed hidden-object quads are dropped (see Custom Shader Filter); an active grid always draws untouched. Vertex uploads also shrink: only the changed quad range is re-uploaded when the atlas VBO is already current. The scan is capped at 65,536 quads per frame and reads the same vertices the original draw would upload. On by default; turn it off to see the unfiltered draw path. Draw-only; nothing is re-batched or reordered.",
 			"type": "bool",
 			"default": true
 		},
@@ -178,7 +178,7 @@
 		},
 		"particle-suppression": {
 			"name": "Suppress Off-Screen Particle Simulation",
-			"description": "Skips update() entirely for particle systems whose live particles are fully outside the expanded viewport: no emission, no integration, no quad rebuild, no draws - zero work. Particle state freezes off screen and resumes untouched when the emitter scrolls back into view; nothing is deleted mid-frame. Relative and Grouped systems only; Free systems always simulate. Margin follows the particle cull mode. Off by default.",
+			"description": "Skips update() entirely for particle systems whose live particles are fully outside the expanded viewport: no emission, no integration, no quad rebuild, no upload, no draw - zero work. Particle state freezes off screen and resumes untouched when the emitter scrolls back into view; nothing is deleted mid-frame. Covers Relative, Grouped and Free systems; batched systems always simulate. Margin follows the particle cull mode. On in the Performance and Extreme profiles (re-select the profile once on v2.6.0 to pick this up); off in Balanced/Default.",
 			"type": "bool",
 			"default": false
 		},

@@ -4,7 +4,7 @@ A rendering-focused optimization mod for Geometry Dash 2.2081, built with C++20 
 Geode SDK. It is a successor to [Minimum](https://github.com/ziyyhhk/Minimum), with the
 render path as the main subject rather than a settings collection.
 
-**Status: v2.5.0.** The measured runtime evidence in this
+**Status: v2.6.0.** The measured runtime evidence in this
 README and in `DEVELOPMENT_REPORT.md` - the Engine vs Optimized A/B table and the skip counts -
 comes from earlier in-game runs on a Windows laptop, not from estimates. Those runs predate the
 per-quad batch filter, so they do not measure the current build. The custom panel was
@@ -16,8 +16,11 @@ use v2.3.1 with GPU Batch Filter enabled). v2.5.0 is the audit-and-fix release: 
 settings no longer revert on every launch, every batch-filter rejection is counted and
 logged, the GPU timer ring and GPU-cull latches are fixed, particle/sprite cull correctness
 bugs are fixed, a compact-upload batch path and an honest render-backend request/detection
-feature are added (GD 2.2081 Windows is OpenGL-only; see section 17). The game has
-**not been launched or played** with v2.5.0 yet; the FPS impact of the batch
+feature are added (GD 2.2081 Windows is OpenGL-only; see section 17). v2.6.0 extends the
+batch filter to oversized batches (segmented) and unverified shader programs (restricted
+tier), adds dirty-range uploads, Free-particle culling and default-on particle suppression
+in Performance/Extreme (section 18). The game has
+**not been launched or played** with v2.6.0 yet; the FPS impact of the batch
 filters, the compact path and the GPU frame-time line is **not measured**. At the default
 60 FPS cap no draw-path mod can raise the FPS number — see sections 9/10 and 17.
 
@@ -813,3 +816,33 @@ batch-node space guard + emitter-shortcut removal + rotated-pad correction, spri
 blend-guarded opacity skip + σmax radius + memo position key, frame-gate frozen-dt replay
 and mixed-generation refresh, system-tuning success latching, and overlay denominators
 everywhere they were missing.
+
+## 18. v2.6.0 - nothing outside the screen is rendered (objects or particles)
+
+v2.5.0's `inelig` funnel existed to answer "which gate rejected my batches?" — this
+release removes the exclusions it exposed:
+
+* **Segmented filtering** for batches over 16,383 quads (the 16-bit index cap). Dense
+  levels — the ones where filtering matters — no longer fall back to whole-batch draws;
+  segments are filtered with segment-local indices and submitted with an offset into the
+  atlas VBO, fully-culled segments submit nothing, atlas/blend order preserved.
+* **Tiered shader-program gate.** Verified pass-through programs get the full filter
+  (collapsed + off-clip drops). Any other real program (with Custom Shader Filter on)
+  gets the restricted tier: only GD's collapsed hidden-object quads (four identical
+  vertices) are dropped. No program / unconfirmed backend / filter setting off draws
+  untouched, counted as before. The GPU and compact paths remain verified-tier only.
+* **Dirty-range uploads.** `updateQuad` writes are tracked per atlas; when the VBO is
+  known-complete and the changed range is ≤75% of the atlas, only those bytes are
+  re-uploaded (insert/remove/resize invalidate to a full upload). One moving object in a
+  5,000-quad atlas no longer uploads 470 KiB.
+* **Free particles join the cull.** Off-screen draw culling + simulation suppression now
+  cover Free systems too (stock world-space correction, verified against upstream),
+  alongside Relative/Grouped; batched systems still fail open.
+* **Suppression on by default in Performance/Extreme.** Off-screen particles cost zero
+  simulation, zero upload and zero draw in those profiles. (Re-select the profile once
+  after upgrading; v2.5.0's adopt path deliberately doesn't rewrite saved settings.)
+
+Unchanged and still true: draw-only filtering never touches updates/triggers/physics for
+level objects; at the 60 FPS cap none of this moves the FPS number — it removes work,
+uploads and spikes on heavy levels, which the overlay counters (`seg`, `tierB`,
+`partial`, `sims supp`) now prove per level. Not launched in-game yet; CI-verified build.

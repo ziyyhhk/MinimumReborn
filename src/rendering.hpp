@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Geode/cocos/textures/CCTextureAtlas.h>
+#include <cstddef>
 
 // Rendering fast paths implemented by the mod.
 //
@@ -44,5 +45,15 @@ namespace reborn {
     // path, which draws from a mod-owned VBO). Ends with GL_ARRAY_BUFFER unbound, exactly
     // like setupAtlasVertexAttribs.
     void setupVertexAttribsForBuffer(GLuint vbo);
+
+    // Same setup with an extra byte offset into the buffer (segmented batch draws point
+    // into the middle of the atlas VBO; indices are segment-local).
+    void setupVertexAttribsForBufferOffset(GLuint vbo, std::size_t byteOffset);
+
+    // Dirty-range tracking for partial atlas uploads (see rendering.cpp). Called from the
+    // CCTextureAtlas hook: every quad write expands the recorded range; structural
+    // changes (insert/remove/resize) invalidate the slot, forcing a full upload.
+    void noteAtlasQuadDirty(cocos2d::CCTextureAtlas* atlas, unsigned int index);
+    void invalidateAtlasUpload(cocos2d::CCTextureAtlas* atlas);
 
 }

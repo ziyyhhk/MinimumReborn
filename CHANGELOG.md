@@ -1,5 +1,44 @@
 # Changelog
 
+## v2.6.0
+
+"Nothing outside the screen gets rendered" — for objects and particles, on dense levels
+too. Built on v2.5.0's diagnostics: the `inelig` funnel from v2.5.0 showed which gates
+still excluded the batches that matter, and this release removes those exclusions.
+
+* **Segmented batch filtering.** Batches over 16,383 quads (the 16-bit index cap) used to
+  draw whole forever — precisely the dense levels where filtering pays. They are now
+  scanned and drawn in ≤16,383-quad segments with segment-local indices and an offset
+  into the atlas VBO; atlas order/blending preserved, fully-culled segments submit
+  nothing. New `seg` counter on the Detailed overlay. The 65,536-quad/frame scan budget
+  still bounds total CPU work.
+* **Tiered program gate.** A batch whose shader program cannot be verified as a pure
+  pass-through no longer rejects the whole batch. Tier 2 (stock / byte-identical vertex
+  stage): full filter (collapsed + fully-off-clip drops). Tier 1 (any other real program,
+  with Custom Shader Filter on): only GD's collapsed hidden-object quads (four identical
+  vertices) are dropped — zero pixels under any position-based vertex stage. Tier 0 (no
+  program, backend unconfirmed, or Custom Shader Filter off): untouched draw, counted as
+  before. GPU/compact paths stay Passthrough-tier-only. New `tierB` counter.
+* **Dirty-range vertex uploads.** A dirty atlas used to re-upload `total × 96` bytes even
+  when one object moved. `CCTextureAtlas::updateQuad` is now tracked (min/max index per
+  atlas); when the VBO is known-complete for the current total/capacity and the recorded
+  range covers ≤75% of the atlas, only that byte range is uploaded. Insert/remove/resize
+  invalidate the slot (full upload), as does any total/capacity mismatch — fail-open
+  everywhere. New `partial` counter (uploads + bytes saved tracked).
+* **Free particle systems are now culled too.** Off-screen draw culling and simulation
+  suppression cover Relative, Grouped **and Free** (non-batched) systems, using stock
+  cocos2d-x 2.2.1's exact translation correction for Free (world-space current/start
+  positions) verified against upstream `CCParticleSystem::update`. Batched systems still
+  fail open (batch-node space).
+* **Suppression is on in Performance/Extreme profiles.** Off-screen particles now cost
+  zero simulation + zero upload + zero draw by default in those profiles, not just zero
+  draw. Existing profile users: re-select Performance/Extreme once (the v2.5.0
+  adopt-without-apply path correctly does not rewrite saved settings on upgrade).
+* **Verification:** CI build on Windows (Geode 5.11.2, windows-2022 runner pin from
+  v2.5.0). Not launched in-game yet — first run should confirm on a dense level:
+  `seg > 0`, `tierB > 0` on shader levels with `inelig prog` dropping, `partial > 0`
+  with static scenery, and particle `sims supp` moving in Performance.
+
 ## v2.5.0
 
 The "optimization does nothing" release: twenty parallel code audits/research passes

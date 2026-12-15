@@ -188,6 +188,10 @@ namespace reborn {
         std::atomic<std::uint64_t> batchIneligibleProgram{0};
         std::atomic<std::uint64_t> batchIneligibleBudget{0};
         std::atomic<std::uint64_t> batchIneligibleBackend{0};
+        std::atomic<std::uint64_t> batchSegmentedDraws{0};
+        std::atomic<std::uint64_t> batchTierUnverified{0};
+        std::atomic<std::uint64_t> batchPartialUploads{0};
+        std::atomic<std::uint64_t> batchPartialBytesSaved{0};
         std::atomic<std::uint64_t> batchRegrownRejected{0};
         std::atomic<std::uint64_t> batchProjectionRejected{0};
         std::atomic<std::uint64_t> batchScansNoCull{0};

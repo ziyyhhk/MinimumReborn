@@ -13,6 +13,7 @@
 #include <Geode/modify/CCParticleSystemQuad.hpp>
 #include <Geode/modify/CCSprite.hpp>
 #include <Geode/modify/CCSpriteBatchNode.hpp>
+#include <Geode/modify/CCTextureAtlas.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
@@ -74,15 +75,16 @@ using namespace geode::prelude;
 // 3. Particle systems
 // ---------------------------------------------------------------------------------------
 // * Idle: no draw at all at zero live particles.
-// * Off-screen: a live particle system whose draws live in emitter-local space and whose live
-//   particles lie fully outside the visible rect is not drawn. The AABB is measured from the
-//   actual particle positions of this frame (plus each particle's own size), mapped to the
-//   world through the emitter's own rotation, scale and origin, and tested against the
-//   expanded viewport with the same world-space corner test the sprite fast-out uses. It
-//   still updates, so emission timing, lifetimes and motion are unchanged. Covers the
-//   Relative and Grouped position types; Free systems are always drawn: their particles live
-//   in an absolute frame and no transform is safe to assume. If the emitter itself is on
-//   screen the system is drawn without touching the particle data at all.
+// * Off-screen: a live particle system whose live particles lie fully outside the visible
+//   rect is not drawn. The AABB is measured from the actual particle positions of this
+//   frame (plus each particle's own size), mapped to the world through the emitter's own
+//   rotation, scale and origin, and tested against the expanded viewport with the same
+//   world-space corner test the sprite fast-out uses. It still updates (unless
+//   suppression is on), so emission timing, lifetimes and motion are unchanged. Covers
+//   Relative, Grouped AND Free position types (Free since v2.6.0, using stock's
+//   world-space translation correction) for non-batched systems; batched systems draw in
+//   batch-node space and are always drawn. There is no emitter-on-screen shortcut: an
+//   on-screen emitter can spray every particle off-screen.
 // * Pool cap: clamping the requested pool BEFORE the original initWithTotalParticles runs
 //   means the particle, quad and index buffers are all allocated for the capped size, so no
 //   code can ever index past its buffer. Only affects systems created afterwards.
@@ -164,43 +166,138 @@ using namespace geode::prelude;
 
 namespace reborn {
 
-    // Uploads the atlas dirty range - byte-identical to what the original draw uploads -
-    // and clears the dirty flag. Shared by the CPU and GPU filter paths.
+    // ---------------------------------------------------------------------------------------
+    // Dirty-range atlas upload tracking (v2.6.0)
+    // ---------------------------------------------------------------------------------------
+    // The stock draw uploads the WHOLE atlas vertex buffer (total x 96 bytes) whenever
+    // any single quad in it changed. In a dense level with one moving group that is
+    // megabytes per frame for a handful of changed quads. This tracks, per atlas, the
+    // min/max quad index written through CCTextureAtlas::updateQuad since the last
+    // upload, plus whether the VBO is known to hold a complete upload of the current
+    // total/capacity. When it is, uploadAtlasVerticesIfDirty uploads only the recorded
+    // byte range; the rest of the VBO already holds the current bytes. ANY doubt -
+    // unknown atlas, total/capacity changed, structural insert/remove/resize (hooked,
+    // invalidates the slot), range spanning >75% of the atlas - falls back to the full
+    // upload, which re-establishes the known-complete state. Main thread only, fixed
+    // 64-slot direct-mapped table, no allocation.
+    struct AtlasUploadSlot {
+        CCTextureAtlas* atlas = nullptr;
+        unsigned int uploadedTotal = 0;  // total the VBO is known-complete for (0 = unknown)
+        unsigned int capacity = 0;
+        unsigned int dirtyMin = 0;
+        unsigned int dirtyMax = 0;
+        bool hasRange = false;
+    };
+
+    AtlasUploadSlot g_atlasSlots[64];
+
+    AtlasUploadSlot& atlasSlotFor(CCTextureAtlas* atlas) {
+        auto const idx = static_cast<std::size_t>(
+            (reinterpret_cast<std::uintptr_t>(atlas) >> 4u) % 64u
+        );
+        AtlasUploadSlot& slot = g_atlasSlots[idx];
+        if (slot.atlas != atlas) {
+            slot = AtlasUploadSlot{};
+            slot.atlas = atlas;
+        }
+        return slot;
+    }
+
+    void noteAtlasQuadDirty(CCTextureAtlas* atlas, unsigned int index) {
+        if (!atlas) return;
+        AtlasUploadSlot& slot = atlasSlotFor(atlas);
+        if (!slot.hasRange) {
+            slot.dirtyMin = slot.dirtyMax = index;
+            slot.hasRange = true;
+        }
+        else {
+            if (index < slot.dirtyMin) slot.dirtyMin = index;
+            if (index > slot.dirtyMax) slot.dirtyMax = index;
+        }
+    }
+
+    void invalidateAtlasUpload(CCTextureAtlas* atlas) {
+        if (!atlas) return;
+        AtlasUploadSlot& slot = atlasSlotFor(atlas);
+        slot.uploadedTotal = 0;
+        slot.capacity = 0;
+        slot.hasRange = false;
+    }
+
+    // Uploads the atlas dirty range and clears the dirty flag. Shared by the CPU, GPU
+    // and segmented filter paths. Full-range upload is byte-identical to the original
+    // draw; a dirty-range upload writes exactly the quads recorded since the VBO was
+    // last known-complete (see above) and leaves the rest untouched.
     // Reads m_pQuads directly: CCTextureAtlas::getQuads() sets m_bDirty on every call
     // upstream, which would force a full upload per filtered batch even when nothing
     // changed (pre-v2.5.0 waste; the original draw reads the field directly too).
     void uploadAtlasVerticesIfDirty(CCTextureAtlas* atlas, unsigned int total) {
         glBindBuffer(GL_ARRAY_BUFFER, atlas->m_pBuffersVBO[0]);
         if (atlas->m_bDirty) {
-            glBufferSubData(
-                GL_ARRAY_BUFFER, 0,
-                static_cast<GLsizeiptr>(sizeof(ccV3F_C4B_T2F_Quad) * total),
-                atlas->m_pQuads
-            );
+            AtlasUploadSlot& slot = atlasSlotFor(atlas);
+            unsigned int const rangeQuads = slot.hasRange
+                ? (slot.dirtyMax - slot.dirtyMin + 1u)
+                : total;
+            bool const canPartial = slot.hasRange
+                && slot.uploadedTotal == total
+                && slot.capacity == atlas->getCapacity()
+                && slot.dirtyMax < total
+                && static_cast<std::uint64_t>(rangeQuads) * 4ull <= static_cast<std::uint64_t>(total) * 3ull;
+            if (canPartial) {
+                glBufferSubData(
+                    GL_ARRAY_BUFFER,
+                    static_cast<GLsizeiptr>(sizeof(ccV3F_C4B_T2F_Quad) * slot.dirtyMin),
+                    static_cast<GLsizeiptr>(sizeof(ccV3F_C4B_T2F_Quad) * rangeQuads),
+                    atlas->m_pQuads + slot.dirtyMin
+                );
+                counters().batchPartialUploads.fetch_add(1, std::memory_order_relaxed);
+                counters().batchPartialBytesSaved.fetch_add(
+                    static_cast<std::uint64_t>(sizeof(ccV3F_C4B_T2F_Quad) * (total - rangeQuads)),
+                    std::memory_order_relaxed
+                );
+            }
+            else {
+                glBufferSubData(
+                    GL_ARRAY_BUFFER, 0,
+                    static_cast<GLsizeiptr>(sizeof(ccV3F_C4B_T2F_Quad) * total),
+                    atlas->m_pQuads
+                );
+                slot.uploadedTotal = total;
+                slot.capacity = atlas->getCapacity();
+            }
             atlas->m_bDirty = false;
+            slot.hasRange = false;
         }
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
     // Enables PosColorTex attributes and binds the interleaved pointers against the given
-    // vertex buffer. The buffer binding captured at glVertexAttribPointer time persists.
-    void setupVertexAttribsForBuffer(GLuint vbo) {
+    // vertex buffer (optionally offset into it). The buffer binding captured at
+    // glVertexAttribPointer time persists.
+    void setupVertexAttribsForBufferOffset(GLuint vbo, std::size_t byteOffset) {
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         ccGLEnableVertexAttribs(kCCVertexAttribFlag_PosColorTex);
         GLsizei const stride = static_cast<GLsizei>(sizeof(ccV3F_C4B_T2F));
+        auto const ptr = [byteOffset](std::size_t fieldOffset) {
+            return reinterpret_cast<GLvoid const*>(byteOffset + fieldOffset);
+        };
         glVertexAttribPointer(
             kCCVertexAttrib_Position, 3, GL_FLOAT, GL_FALSE, stride,
-            reinterpret_cast<GLvoid const*>(offsetof(ccV3F_C4B_T2F, vertices))
+            ptr(offsetof(ccV3F_C4B_T2F, vertices))
         );
         glVertexAttribPointer(
             kCCVertexAttrib_Color, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
-            reinterpret_cast<GLvoid const*>(offsetof(ccV3F_C4B_T2F, colors))
+            ptr(offsetof(ccV3F_C4B_T2F, colors))
         );
         glVertexAttribPointer(
             kCCVertexAttrib_TexCoords, 2, GL_FLOAT, GL_FALSE, stride,
-            reinterpret_cast<GLvoid const*>(offsetof(ccV3F_C4B_T2F, texCoords))
+            ptr(offsetof(ccV3F_C4B_T2F, texCoords))
         );
         glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+
+    void setupVertexAttribsForBuffer(GLuint vbo) {
+        setupVertexAttribsForBufferOffset(vbo, 0);
     }
 
     void setupAtlasVertexAttribs(CCTextureAtlas* atlas) {
@@ -452,19 +549,27 @@ namespace {
         );
     }
 
-    // True when a particle system whose draws live in emitter-local space cannot paint
-    // anything inside the expanded view. Covers Relative and Grouped; Free systems are left
-    // alone (their particles live in an absolute frame and no transform is safe to assume).
+    // True when a particle system cannot paint anything inside the expanded view.
+    // Covers all three position types for NON-batched systems (batched systems draw in
+    // batch-node space and fail open below):
+    //   * Relative: stock correction uses LOCAL positions (current = node position,
+    //     startPos = node position at particle init);
+    //   * Free: the same stock formula, but current/startPos are WORLD positions
+    //     (convertToWorldSpace at update/init), verified against cocos2d-x 2.2.1
+    //     CCParticleSystem::update in v2.6.0 - previously Free was excluded entirely;
+    //   * Grouped: simulation positions are already emitter-local, no correction.
     //
     // The bound is measured from the same particle data this frame draws - including the same
-    // per-particle translation correction cocos2d applies for Relative emitters, and the emitter's
+    // per-particle translation correction cocos2d applies, and the emitter's
     // own world basis for position, rotation and scale. The local AABB (expanded by each
     // particle's own size) is mapped through the emitter's frame; the containing
     // world-space rectangle therefore holds every quad this frame will submit. Any doubt
-    // answers "draw".
+    // answers "draw". (GD's fork may tweak Free handling; the Conservative margin absorbs
+    // small divergences, and every non-finite input fails open.)
     bool particleOffScreen(CCParticleSystem* system, double margin) {
         tCCPositionType const type = system->getPositionType();
-        if (type != kCCPositionTypeRelative && type != kCCPositionTypeGrouped) return false;
+        if (type != kCCPositionTypeRelative && type != kCCPositionTypeGrouped
+            && type != kCCPositionTypeFree) return false;
 
         // Batched systems submit quads in the BATCH node's space, not the emitter's:
         // stock update() adds m_obPosition for batched systems and the predicted AABB
@@ -492,28 +597,32 @@ namespace {
         tCCParticle const* particles = system->m_pParticles;
         if (!particles) return false;
 
-        // Relative draws live in the emitter's frame after the engine has compensated for the
-        // emitter's translation, exactly as cocos2d's update() computes it. Grouped particles
-        // are already emitter-local.
-        CCPoint const current(system->getPositionX(), system->getPositionY());
+        // Draw-local position exactly as stock update() computes newPos (non-batched):
+        // Relative subtracts the LOCAL translation delta, Free subtracts the WORLD
+        // translation delta (current world origin = basis.origin), Grouped uses the
+        // simulation position as-is. The world AABB below maps draw-local through the
+        // emitter basis, which is where the quad is actually submitted.
+        CCPoint const current = (type == kCCPositionTypeFree)
+            ? basis.origin
+            : CCPoint(system->getPositionX(), system->getPositionY());
 
         double minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0;
         for (unsigned int i = 0; i < count; ++i) {
             CCPoint const rel(particles[i].pos);
             float const size = particles[i].size;
             if (!isFinite(rel.x) || !isFinite(rel.y) || !isFinite(size)) return false;
-            // startPos feeds the Relative correction below; a garbage value (e.g. after
-            // a live Grouped->Relative type switch) would produce a finite-but-wrong
-            // AABB. Fail open instead.
-            if (type == kCCPositionTypeRelative
+            // startPos feeds the Relative/Free correction below; a garbage value (e.g.
+            // after a live type switch) would produce a finite-but-wrong AABB. Fail
+            // open instead. (Grouped never reads startPos; stock doesn't set it there.)
+            if (type != kCCPositionTypeGrouped
                 && (!isFinite(particles[i].startPos.x) || !isFinite(particles[i].startPos.y))) {
                 return false;
             }
 
-            CCPoint const draw = (type == kCCPositionTypeRelative)
-                ? ccp(rel.x - (current.x - particles[i].startPos.x),
-                      rel.y - (current.y - particles[i].startPos.y))
-                : rel;
+            CCPoint const draw = (type == kCCPositionTypeGrouped)
+                ? rel
+                : ccp(rel.x - (current.x - particles[i].startPos.x),
+                      rel.y - (current.y - particles[i].startPos.y));
 
             // Rotated particle quads reach size*sqrt(2)/2 per axis, not size/2; the old
             // pad under-bounded by ~0.21*size and could clip a visible corner sliver of
@@ -619,27 +728,43 @@ namespace {
 #endif
     }
 
-    // True when the batch's shader program cannot alter vertex positions: it is the stock
-    // PositionTextureColor program, or - on Windows - its vertex stage is byte-identical to the
-    // stock program's vertex stage. That accepts fragment-only effects (the shape of GD's
-    // shader library) but never a shader that could displace geometry, and any doubt fails
-    // open to the original draw.
-    bool verifiablePassthroughProgram(CCSpriteBatchNode* batch) {
+    // How much the batch filter may trust a batch's shader program (v2.6.0 tiers):
+    //   Passthrough - stock program, or (Windows, custom-shader-filter on) a vertex stage
+    //     byte-identical to stock. Full filter: zero-area AND fully-off-clip drops.
+    //   Unverified  - a real program we could not prove passthrough. Restricted filter:
+    //     only quads whose four vertices are IDENTICAL in model space are dropped. That
+    //     is GD's own hidden-object marker (updateTransform collapses hidden sprites to
+    //     (0,0,0) x4): a point has no area for any vertex stage that is a function of
+    //     position to rasterize, and every custom vertex stage in GD's shader-object
+    //     system is a fullscreen fragment effect, not a per-object displacer. This tier
+    //     exists because the pre-v2.6.0 all-or-nothing gate rejected EVERY batch on any
+    //     level whose program instance/source readback didn't match assumptions.
+    //   None        - no program at all, GL backend unconfirmed, or the user turned the
+    //     custom-shader filter off for a non-stock program. Batch draws untouched.
+    enum class ProgramTier : std::uint8_t { None = 0, Unverified, Passthrough };
+
+    ProgramTier batchProgramTier(CCSpriteBatchNode* batch) {
         // Shader-source introspection is raw GL: never issue it without a confirmed
         // OpenGL context (the batch eligibility gate already counts this case; this is
         // belt-and-braces for any future caller).
-        if (!reborn::glFeaturesAllowed()) return false;
+        if (!reborn::glFeaturesAllowed()) return ProgramTier::None;
         CCGLProgram* program = batch->getShaderProgram();
-        if (!program) return false;
+        if (!program) return ProgramTier::None;
         CCShaderCache* cache = CCShaderCache::sharedShaderCache();
         CCGLProgram* stock = cache ? cache->programForKey(kCCShader_PositionTextureColor)
                                    : nullptr;
-        if (!stock) return false;
-        if (program == stock) return true;
-        if (!g_flags.customShaderFilter) return false;
+        if (stock && program == stock) return ProgramTier::Passthrough;
+        // Non-stock program: the user setting gates even the restricted tier (turning
+        // Custom Shader Filter off means "don't touch custom-program batches at all").
+        if (!g_flags.customShaderFilter) {
+            // Stock pointer itself would have returned Passthrough above regardless of
+            // the setting (stock batches are the normal path); a non-stock program with
+            // the setting off draws untouched, as before.
+            return ProgramTier::None;
+        }
+        if (!stock) return ProgramTier::Unverified;
 
 #ifdef GEODE_IS_WINDOWS
-        bool ok = false;
         char custom[kMaxShaderSourceBytes] = {};
         char stockSource[kMaxShaderSourceBytes] = {};
         GLsizei lenCustom = -1, lenStock = -1;
@@ -649,11 +774,11 @@ namespace {
                                 kMaxShaderSourceBytes, &lenStock)
             && lenCustom == lenStock && lenCustom > 0
             && std::memcmp(custom, stockSource, static_cast<size_t>(lenCustom)) == 0) {
-            ok = true;
+            return ProgramTier::Passthrough;
         }
-        return ok;
+        return ProgramTier::Unverified;
 #else
-        return false;
+        return ProgramTier::Unverified;
 #endif
     }
 
@@ -666,7 +791,7 @@ namespace {
 
     char const* batchRejectName(BatchReject reject) {
         switch (reject) {
-            case BatchReject::TooLarge: return "too-large (>16383 quads)";
+            case BatchReject::TooLarge: return "empty batch";
             case BatchReject::Capacity: return "over atlas capacity";
             case BatchReject::NoAtlasData: return "no quad data/texture";
             case BatchReject::Vbo: return "no vertex VBO";
@@ -694,14 +819,19 @@ namespace {
     }
 
     // Checks that can be made before the child transform pass. The caller re-checks the quad
-    // count afterwards because updateTransform can grow the atlas.
-    BatchReject batchFilterEligible(CCSpriteBatchNode* batch, CCTextureAtlas* atlas, unsigned int total) {
+    // count afterwards because updateTransform can grow the atlas. On a None return,
+    // tierOut holds the program tier the scan must respect. Batches larger than
+    // kMaxFilterQuads are ELIGIBLE again (v2.6.0): the caller segments them.
+    BatchReject batchFilterEligible(
+        CCSpriteBatchNode* batch, CCTextureAtlas* atlas, unsigned int total, ProgramTier& tierOut
+    ) {
+        tierOut = ProgramTier::None;
         // Raw-GL submission requires a confirmed OpenGL context. On stock GD 2.2081 this
         // latches OpenGL within the first drawn frames; until then (and under any
         // non-GL backend) batches draw untouched and this counter says so.
         if (!reborn::glFeaturesAllowed()) return BatchReject::Backend;
         if (!atlas) return BatchReject::NoAtlasData;
-        if (total == 0 || total > kMaxFilterQuads) return BatchReject::TooLarge;
+        if (total == 0) return BatchReject::TooLarge;
         if (total > atlas->getCapacity()) return BatchReject::Capacity;
         if (!atlas->m_pQuads || !atlas->getTexture()) return BatchReject::NoAtlasData;
         // Only VBO[0] (vertices) is required: the filtered and compact draws bind it plus
@@ -711,7 +841,8 @@ namespace {
         if (batch->m_bManualSortAllChildrenDirty) return BatchReject::ManualSort;
         CCGridBase* grid = batch->getGrid();
         if (grid && grid->isActive()) return BatchReject::Grid;
-        if (!verifiablePassthroughProgram(batch)) return BatchReject::Program;
+        tierOut = batchProgramTier(batch);
+        if (tierOut == ProgramTier::None) return BatchReject::Program;
         if (g_batchScanBudget < total) return BatchReject::Budget;
         return BatchReject::None;
     }
@@ -721,10 +852,16 @@ namespace {
     // non-screen projection looked exactly like "scanning, culling nothing".
     constexpr unsigned int kFilterAborted = static_cast<unsigned int>(-1);
 
-    // Returns the number of quads written to `indices`, or kFilterAborted when the
-    // projection is not screen-space (fail open). The caller has already checked the
-    // budget and the quad count.
-    unsigned int filterBatchQuads(CCTextureAtlas* atlas, unsigned int total, GLushort* indices) {
+    // Scans quads [startQuad, startQuad+segTotal) and writes SEGMENT-LOCAL indices
+    // (vertex i of the segment is index i*4) for the kept quads, in atlas order.
+    // Returns the kept count, or kFilterAborted when the projection is not screen-space
+    // (fail open). Identical-vertex quads (GD's collapsed hidden objects) are dropped
+    // under every program tier; fully-off-clip and degenerate-area drops additionally
+    // require dropOutside (verified passthrough program tier).
+    unsigned int filterBatchQuads(
+        CCTextureAtlas* atlas, unsigned int startQuad, unsigned int segTotal,
+        GLushort* indices, bool dropOutside
+    ) {
         kmMat4 projection{};
         kmMat4 modelview{};
         kmGLGetMatrix(KM_GL_PROJECTION, &projection);
@@ -738,7 +875,8 @@ namespace {
         if (!quads) return kFilterAborted;
 
         unsigned int kept = 0;
-        for (unsigned int i = 0; i < total; ++i) {
+        for (unsigned int local = 0; local < segTotal; ++local) {
+            unsigned int const i = startQuad + local;
             ccV3F_C4B_T2F_Quad const& quad = quads[i];
             float const xs[4] = {
                 quad.tl.vertices.x, quad.bl.vertices.x, quad.tr.vertices.x, quad.br.vertices.x
@@ -749,6 +887,16 @@ namespace {
             float const zs[4] = {
                 quad.tl.vertices.z, quad.bl.vertices.z, quad.tr.vertices.z, quad.br.vertices.z
             };
+
+            // GD's hidden-object marker: four identical vertices. Dropped under every
+            // program tier (including Unverified) - a collapsed point quad has no area
+            // to rasterize. NaN vertices compare unequal and fall through to the
+            // fail-open usable check below, which keeps the quad.
+            if (xs[1] == xs[0] && xs[2] == xs[0] && xs[3] == xs[0]
+                && ys[1] == ys[0] && ys[2] == ys[0] && ys[3] == ys[0]
+                && zs[1] == zs[0] && zs[2] == zs[0] && zs[3] == zs[0]) {
+                continue;
+            }
 
             double ndcX[4] = {};
             double ndcY[4] = {};
@@ -802,10 +950,14 @@ namespace {
                 double const dx = ndcX[1] - ndcX[3];
                 double const dy = ndcY[1] - ndcY[3];
                 double const area2 = std::fabs(cx * dy - cy * dx);
-                if (outside || (area1 < 1e-12 && area2 < 1e-12)) continue;
+                // Off-clip / degenerate-area drops judge the quad by its ORIGINAL
+                // positions, which is only sound when the vertex stage provably passes
+                // positions through (Passthrough tier). Unverified tiers already
+                // dropped identical-vertex quads above and keep everything else.
+                if (dropOutside && (outside || (area1 < 1e-12 && area2 < 1e-12))) continue;
             }
 
-            GLushort const base = static_cast<GLushort>(i * 4);
+            GLushort const base = static_cast<GLushort>(local * 4);
             GLushort* out = indices + kept * 6;
             out[0] = base;
             out[1] = static_cast<GLushort>(base + 1);
@@ -1221,6 +1373,8 @@ namespace {
         std::uint64_t batchIneligProgram = 0;
         std::uint64_t batchIneligBudget = 0;
         std::uint64_t batchIneligBackend = 0;
+        std::uint64_t batchSegmentedDraws = 0;
+        std::uint64_t batchTierUnverified = 0;
         std::uint64_t batchRegrownRejected = 0;
         std::uint64_t batchProjectionRejected = 0;
         std::uint64_t batchScansNoCull = 0;
@@ -1372,6 +1526,8 @@ namespace reborn {
         add(c.batchIneligibleProgram, g_hot.batchIneligProgram);
         add(c.batchIneligibleBudget, g_hot.batchIneligBudget);
         add(c.batchIneligibleBackend, g_hot.batchIneligBackend);
+        add(c.batchSegmentedDraws, g_hot.batchSegmentedDraws);
+        add(c.batchTierUnverified, g_hot.batchTierUnverified);
         add(c.batchRegrownRejected, g_hot.batchRegrownRejected);
         add(c.batchProjectionRejected, g_hot.batchProjectionRejected);
         add(c.batchScansNoCull, g_hot.batchScansNoCull);
@@ -1476,6 +1632,36 @@ struct SpriteDrawFastPath : Modify<SpriteDrawFastPath, CCSprite> {
     }
 };
 
+// Dirty-range tracking hooks for partial atlas uploads (see uploadAtlasVerticesIfDirty
+// in the reborn block above). updateQuad expands the recorded range; every structural
+// change that shifts quad indices invalidates the slot so the next upload is full.
+struct AtlasUploadTracker : Modify<AtlasUploadTracker, CCTextureAtlas> {
+    void updateQuad(ccV3F_C4B_T2F_Quad* quad, unsigned int index) {
+        reborn::noteAtlasQuadDirty(this, index);
+        CCTextureAtlas::updateQuad(quad, index);
+    }
+    void insertQuad(ccV3F_C4B_T2F_Quad* quad, unsigned int index) {
+        reborn::invalidateAtlasUpload(this);
+        CCTextureAtlas::insertQuad(quad, index);
+    }
+    void insertQuads(ccV3F_C4B_T2F_Quad* quads, unsigned int index, unsigned int amount) {
+        reborn::invalidateAtlasUpload(this);
+        CCTextureAtlas::insertQuads(quads, index, amount);
+    }
+    void insertQuadFromIndex(unsigned int fromIndex, unsigned int newIndex) {
+        reborn::invalidateAtlasUpload(this);
+        CCTextureAtlas::insertQuadFromIndex(fromIndex, newIndex);
+    }
+    void removeQuadAtIndex(unsigned int index) {
+        reborn::invalidateAtlasUpload(this);
+        CCTextureAtlas::removeQuadAtIndex(index);
+    }
+    bool resizeCapacity(unsigned int n) {
+        reborn::invalidateAtlasUpload(this);
+        return CCTextureAtlas::resizeCapacity(n);
+    }
+};
+
 // Per-quad filtering inside CCSpriteBatchNode::draw, the path GD uses for level objects.
 // The batch keeps its single GL submission, its blend state and its atlas order; only quads
 // that cannot produce a pixel are left out of the index list. The child updateTransform pass
@@ -1509,8 +1695,9 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                 return;
             }
 
+            ProgramTier tier = ProgramTier::None;
             BatchReject const reject = g_flags.batchCull
-                ? batchFilterEligible(this, atlas, total)
+                ? batchFilterEligible(this, atlas, total, tier)
                 : BatchReject::None;
             if (g_flags.batchCull && reject != BatchReject::None) {
                 noteBatchRejectOnce(reject, total);
@@ -1554,8 +1741,9 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                 bool const dirtyAfterPass = atlas->m_bDirty;
                 // The pass can grow the atlas. Re-check every bound before indexing, and
                 // draw whole if the grown batch does not fit the remaining scan budget.
-                if (total > kMaxFilterQuads || total > atlas->getCapacity()
-                    || total > g_batchScanBudget) {
+                // (The 16,383-quad index cap no longer rejects here: oversized batches
+                // take the segmented path below, v2.6.0.)
+                if (total > atlas->getCapacity() || total > g_batchScanBudget) {
                     ++g_hot.batchRegrownRejected;
                     drawWholeBatch();
                     return;
@@ -1563,12 +1751,24 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
 
                 g_batchScanBudget -= total;
 
+                if (tier == ProgramTier::Unverified) ++g_hot.batchTierUnverified;
+
+                // Oversized batches: filter in <=16,383-quad segments with segment-local
+                // indices and an offset into the atlas VBO. The GPU and compact paths
+                // stay single-segment only (their buffers are sized for one segment).
+                if (total > kMaxFilterQuads) {
+                    drawSegmentedBatch(atlas, total, tier);
+                    return;
+                }
+
                 // GPU compute path for large batches (opt-in). One dispatch, no readback,
                 // indices built on the GPU, submitted with glDrawElementsIndirect. Any
                 // failure falls back to the CPU filter below with nothing drawn and no
                 // GL state left bound. The CPU path re-uploads nothing (the dirty flag was
                 // cleared above).
-                if (g_flags.gpuBatchCull && total > kGpuBatchCullMinQuads) {
+                // GPU path judges quads by original positions: Passthrough tier only.
+                if (g_flags.gpuBatchCull && tier == ProgramTier::Passthrough
+                    && total > kGpuBatchCullMinQuads) {
                     CC_NODE_DRAW_SETUP();
                     ccGLBlendFunc(m_blendFunc.src, m_blendFunc.dst);
                     reborn::uploadAtlasVerticesIfDirty(atlas, total);
@@ -1583,7 +1783,7 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                 unsigned int kept = 0;
                 if (g_flags.shaderTrace) {
                     auto const scanStart = std::chrono::steady_clock::now();
-                    kept = filterBatchQuads(atlas, total, g_filterIndices);
+                    kept = filterBatchQuads(atlas, 0, total, g_filterIndices, tier == ProgramTier::Passthrough);
                     auto const scanTime = std::chrono::steady_clock::now() - scanStart;
                     g_traceBatchScanNs += static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(scanTime).count()
@@ -1592,7 +1792,7 @@ struct BatchNodeTelemetry : Modify<BatchNodeTelemetry, CCSpriteBatchNode> {
                     ++g_traceBatchScans;
                 }
                 else {
-                    kept = filterBatchQuads(atlas, total, g_filterIndices);
+                    kept = filterBatchQuads(atlas, 0, total, g_filterIndices, tier == ProgramTier::Passthrough);
                 }
 
                 if (kept == kFilterAborted) {
@@ -1665,6 +1865,103 @@ private:
         bool const trace = g_flags.shaderTrace;
         if (trace) traceNoteBatchStart();
         CCSpriteBatchNode::draw();
+        if (trace) traceNoteBatchEnd();
+    }
+
+    // Segmented filtered draw for batches over the 16,383-quad index cap (v2.6.0).
+    // Pre-v2.6.0 such batches drew whole forever - exactly the dense levels where the
+    // filter matters most. Each segment is scanned with segment-local indices and
+    // submitted with the vertex attribute pointers offset into the atlas VBO; atlas
+    // order (hence blending) is preserved across segments, and a fully-culled segment
+    // submits nothing. The caller already ran the updateTransform pass, deducted the
+    // scan budget for the WHOLE batch, and re-checked capacity; the projection is
+    // pre-checked here before anything is drawn so an unusable projection still falls
+    // back to one untouched original draw. GPU/compact paths don't apply (single
+    // segment buffers) - segmented batches use this CPU path.
+    void drawSegmentedBatch(CCTextureAtlas* atlas, unsigned int total, ProgramTier tier) {
+        ++g_hot.batchSegmentedDraws;
+        bool const dropOutside = tier == ProgramTier::Passthrough;
+
+        kmMat4 projection{};
+        kmGLGetMatrix(KM_GL_PROJECTION, &projection);
+        if (!projectionIsScreenSpace(projection)) {
+            ++g_hot.batchProjectionRejected;
+            drawWholeBatch();
+            return;
+        }
+
+        auto fillSequential = [](unsigned int count) {
+            for (unsigned int j = 0; j < count; ++j) {
+                GLushort* out = g_filterIndices + j * 6;
+                GLushort const base = static_cast<GLushort>(j * 4);
+                out[0] = base;
+                out[1] = static_cast<GLushort>(base + 1);
+                out[2] = static_cast<GLushort>(base + 2);
+                out[3] = static_cast<GLushort>(base + 3);
+                out[4] = static_cast<GLushort>(base + 2);
+                out[5] = static_cast<GLushort>(base + 1);
+            }
+        };
+
+        bool const trace = g_flags.shaderTrace;
+        if (trace) traceNoteBatchStart();
+        CC_NODE_DRAW_SETUP();
+        ccGLBlendFunc(m_blendFunc.src, m_blendFunc.dst);
+        ccGLBindTexture2D(atlas->getTexture()->getName());
+        reborn::uploadAtlasVerticesIfDirty(atlas, total);
+
+        constexpr GLint kGlVertexArrayBinding = 0x8074;
+        GLint boundVao = 0;
+        glGetIntegerv(kGlVertexArrayBinding, &boundVao);
+        if (boundVao != 0) glBindVertexArray(0);
+
+        for (unsigned int segStart = 0; segStart < total; segStart += kMaxFilterQuads) {
+            unsigned int const segTotal = std::min(kMaxFilterQuads, total - segStart);
+            ++g_hot.batchScans;
+            unsigned int kept = 0;
+            if (trace) {
+                auto const scanStart = std::chrono::steady_clock::now();
+                kept = filterBatchQuads(atlas, segStart, segTotal, g_filterIndices, dropOutside);
+                auto const scanTime = std::chrono::steady_clock::now() - scanStart;
+                g_traceBatchScanNs += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(scanTime).count()
+                );
+                g_traceBatchScanQuads += segTotal;
+                ++g_traceBatchScans;
+            }
+            else {
+                kept = filterBatchQuads(atlas, segStart, segTotal, g_filterIndices, dropOutside);
+            }
+            if (kept == kFilterAborted) {
+                // Projection was pre-checked and quads were eligibility-checked, so
+                // this is unreachable in practice; fail open per segment regardless.
+                ++g_hot.batchProjectionRejected;
+                fillSequential(segTotal);
+                kept = segTotal;
+            }
+            if (kept < segTotal) {
+                ++g_hot.batchCulled;
+                g_hot.batchQuadsCulled += segTotal - kept;
+            }
+            else {
+                ++g_hot.batchScansNoCull;
+            }
+            if (kept == 0) {
+                ++g_hot.batchFullyCulled;
+                continue;
+            }
+            reborn::setupVertexAttribsForBufferOffset(
+                atlas->m_pBuffersVBO[0],
+                static_cast<std::size_t>(segStart) * sizeof(ccV3F_C4B_T2F_Quad)
+            );
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(kept * 6), GL_UNSIGNED_SHORT, g_filterIndices);
+            CC_INCREMENT_GL_DRAWS(1);
+        }
+
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        if (boundVao != 0) glBindVertexArray(static_cast<GLuint>(boundVao));
         if (trace) traceNoteBatchEnd();
     }
 };

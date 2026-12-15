@@ -58,7 +58,7 @@ namespace reborn {
                 || key == "particle-cull-mode" || key == "scene-cull"
                 || key == "batch-culling" || key == "cap-particles"
                 || key == "particle-cap" || key == "background-throttle"
-                || key == "background-fps";
+                || key == "background-fps" || key == "particle-suppression";
         }
 
         // Adaptive particle cap state. 0 = inactive (the configured cap is used). Only ever
@@ -82,6 +82,7 @@ namespace reborn {
             char const* sceneCull;
             char const* particleCull;
             bool batchCull;
+            bool particleSuppression;
         };
 
         // Only features that exist are listed. No profile claims a feature the build lacks.
@@ -93,11 +94,16 @@ namespace reborn {
         // batch filter works inside the batched path instead. It removes only quads that
         // cannot produce a pixel, keeps atlas order and blend state, and is bounded by a
         // per-frame scan budget, so it is safe as a default rather than an opt-in extra.
+        //
+        // Performance/Extreme also enable particle SUPPRESSION (v2.6.0): off-screen
+        // particle systems skip simulation entirely - no emission, no integration, no
+        // quad rebuild, no upload - not just the draw. State freezes off-screen and
+        // resumes with the next frame's dt, so there is no catch-up burst.
         constexpr ProfileValues kProfiles[] = {
-            {"Default",     256, 20, false, "Off",          "Off",          false},
-            {"Balanced",    128, 20, true,  "Off",          "Conservative", true},
-            {"Performance",  64, 15, true,  "Conservative", "Conservative", true},
-            {"Extreme",      32, 10, true,  "Aggressive",   "Aggressive",   true},
+            {"Default",     256, 20, false, "Off",          "Off",          false, false},
+            {"Balanced",    128, 20, true,  "Off",          "Conservative", true,  false},
+            {"Performance",  64, 15, true,  "Conservative", "Conservative", true,  true},
+            {"Extreme",      32, 10, true,  "Aggressive",   "Aggressive",   true,  true},
         };
 
         char const* profileName(Profile profile) {
@@ -182,6 +188,7 @@ namespace reborn {
             mod->setSettingValue<std::string>("particle-cull-mode", values->particleCull);
             mod->setSettingValue<std::string>("scene-cull", values->sceneCull);
             mod->setSettingValue<bool>("batch-culling", values->batchCull);
+            mod->setSettingValue<bool>("particle-suppression", values->particleSuppression);
             mod->setSettingValue<bool>("cap-particles", true);
             mod->setSettingValue<int64_t>("particle-cap", static_cast<int64_t>(values->particleCap));
 #ifdef GEODE_IS_WINDOWS

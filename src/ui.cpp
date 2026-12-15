@@ -162,7 +162,8 @@ namespace {
                     "logic %u/s | draw %.2f ms (worst %.2f ms) | gpu %s | %s | renderer %s\n"
                     "scene %u/%u/s | sprite fast-out %u/s | particles %u/%u/s | editor %u/%u/s | capped %u/s\n"
                     "batch draws %llu (%llu q) scans %llu culls %llu | culled %u q/s fully %llu empty %llu\n"
-                    "inelig prog %llu bud %llu large %llu other %llu | proj %llu nocull %llu | compact %llu (saved %llu B)\n"
+                    "inelig prog %llu bud %llu large %llu other %llu | proj %llu nocull %llu | seg %llu tierB %llu partial %llu\n"
+                    "compact %llu (saved %llu B)\n"
                     "sims supp %s | trace binds %s | gpu batches %s | gpu quads %s\n"
                     "backend: %s",
                     fps,
@@ -192,6 +193,9 @@ namespace {
                     static_cast<unsigned long long>(ineligOther),
                     static_cast<unsigned long long>(counters.batchProjectionRejected.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(counters.batchScansNoCull.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(counters.batchSegmentedDraws.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(counters.batchTierUnverified.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(counters.batchPartialUploads.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(counters.batchCompactDraws.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(counters.batchCompactBytesSaved.load(std::memory_order_relaxed)),
                     suppText, traceText, gpuBatchesText, gpuQuadsText,
