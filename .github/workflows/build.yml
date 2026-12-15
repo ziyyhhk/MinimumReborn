@@ -13,7 +13,12 @@ permissions:
 jobs:
   build-windows:
     name: Build Windows
-    runs-on: windows-latest
+    # Pinned, not windows-latest: the floating runner drifted to VS 18 / MSVC 14.52,
+    # whose STL statically rejects the Clang version Geode SDK 5.11.2 bundles
+    # (STL1000 "expected Clang 22 or newer", run 49503135008). windows-2022 ships the
+    # VS2022 STL this SDK was built against. Revisit when the SDK pin moves to a
+    # Clang-22-era release (Geode 6.x).
+    runs-on: windows-2022
 
     steps:
       - name: Checkout
